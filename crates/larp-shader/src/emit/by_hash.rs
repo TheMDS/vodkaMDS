@@ -520,27 +520,40 @@ fn parse_profile_spec(spec: &str) -> EnvProfiles {
 fn env_profiles() -> &'static EnvProfiles {
     static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
     ENV.get_or_init(|| {
-        let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
-            return EnvProfiles {
-                file_digest: None,
-                map: std::collections::HashMap::new(),
-                wildcard: None,
-            };
-        };
-        let trimmed = val.trim();
-        let Some(path) = trimmed.strip_prefix('@') else {
+        if let Ok(val) = std::env::var("LARP_SHADER_PROFILES") {
+            let trimmed = val.trim();
+            if let Some(path) = trimmed.strip_prefix('@') {
+                return profiles_from_read(std::fs::read_to_string(path));
+            }
             return parse_profile_spec(trimmed);
-        };
-        // Hash the very same read used to select the rules, including failure.
-        let read = std::fs::read_to_string(path);
-        let mut hash = blake3::Hasher::new();
-        hash.update(&[u8::from(read.is_ok())]);
-        let text = read.unwrap_or_default();
-        hash.update(text.as_bytes());
-        let mut profiles = parse_profile_spec(&text);
-        profiles.file_digest = Some(*hash.finalize().as_bytes());
-        profiles
+        }
+        // A portable local build can select specific optimization profiles
+        // without relying on the launcher's environment. The exact file
+        // contents are included in the existing translation settings digest,
+        // so changed shaders cannot reuse a stock translation by accident.
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(text) = std::fs::read_to_string(exe.with_file_name("shader-profiles.txt"))
+        {
+            let profiles = profiles_from_read(Ok(text));
+            if !profiles.map.is_empty() || profiles.wildcard.is_some() {
+                eprintln!("local build: shader-profiles.txt active ({} specific profiles, wildcard={})",
+                    profiles.map.len(), profiles.wildcard.is_some());
+                return profiles;
+            }
+        }
+        EnvProfiles { file_digest: None, map: std::collections::HashMap::new(), wildcard: None }
     })
+}
+
+fn profiles_from_read(read: std::io::Result<String>) -> EnvProfiles {
+    // Hash the very same read used to select the rules, including failure.
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(read.is_ok())]);
+    let text = read.unwrap_or_default();
+    hash.update(text.as_bytes());
+    let mut profiles = parse_profile_spec(&text);
+    profiles.file_digest = Some(*hash.finalize().as_bytes());
+    profiles
 }
 
 pub(super) fn profile_file_digest() -> Option<[u8; 32]> {

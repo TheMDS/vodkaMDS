@@ -47,7 +47,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
-const MOST_QUEUED: usize = 64;
+// Limit detached recordings and their retained upload/descriptor storage to a
+// smaller backlog while still allowing submission preparation to overlap.
+const MOST_QUEUED: usize = 16;
 
 /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
 fn opted_value(v: &str) -> bool {
@@ -68,7 +70,7 @@ pub(crate) fn on() -> bool {
         }
         tracing::info!(
             "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
-             ExecuteCommandLists returns once host lists are detached"
+             ExecuteCommandLists returns once host lists are detached; backlog limit {MOST_QUEUED}"
         );
         true
     })
@@ -271,7 +273,17 @@ fn worker() {
 }
 
 /// Logs per-frame `LARP_SUBMIT_AHEAD` telemetry alongside the periodic frame line.
-pub(crate) fn line(frames: f64) {
+static REPORT_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// The host's short present intervals also contribute to the five-second report.
+pub(crate) fn note_frames(frames: f64) {
+    if on() && frames > 0.0 {
+        REPORT_FRAMES.fetch_add(frames as u64, Relaxed);
+    }
+}
+
+pub(crate) fn line() {
+    let frames = REPORT_FRAMES.swap(0, Relaxed) as f64;
     if !on() || frames <= 0.0 {
         return;
     }

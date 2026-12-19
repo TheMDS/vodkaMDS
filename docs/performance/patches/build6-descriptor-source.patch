@@ -1,0 +1,170 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0d829d0..e621cc0 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3057,10 +3057,13 @@ impl TransientTableCache {
+     #[inline]
+     fn hash(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
+         let mut h = layout ^ u64::from(count);
+-        for (&entry, record) in entries.iter().zip(records) {
+-            for word in [u64::from(entry & TABLE_SHAPE), record[0], record[1], record[2], record[3]] {
+-                h = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+-            }
++        for (&entry, &[a, b, c, d]) in entries.iter().zip(records) {
++            // As in BundleRecordCache, combine the four record words in
++            // parallel before advancing the hash. Lookup still compares
++            // every record word and the complete shape on a hash match.
++            let mixed = u64::from(entry & TABLE_SHAPE) ^ a.rotate_left(7)
++                ^ b.rotate_left(19) ^ c.rotate_left(37) ^ d.rotate_left(53);
++            h = (h ^ mixed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+         }
+         h ^ (h >> 32)
+     }
+@@ -10753,6 +10756,7 @@ impl State {
+                 self.transient_tables.sync(self.part, scope);
+                 let hash = TransientTableCache::hash(layout, count, &built.entries, &snapshot.entries);
+                 if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
++                    tablefill::add(N::TransientCacheHit, 1);
+                     hit = true;
+                     if matches!(mode, TransientMode::Reuse) {
+                         built.copy_standing(saved);
+@@ -10763,6 +10767,7 @@ impl State {
+                         });
+                     }
+                 } else {
++                    tablefill::add(N::TransientCacheMiss, 1);
+                     insert = Some((hash, (base, slots)));
+                 }
+             }
+diff --git a/crates/larp-gpu/src/tablefill.rs b/crates/larp-gpu/src/tablefill.rs
+index 5ddbfd9..b3829d2 100644
+--- a/crates/larp-gpu/src/tablefill.rs
++++ b/crates/larp-gpu/src/tablefill.rs
+@@ -27,6 +27,8 @@
+ //! described: there is no derivation from title memory to fall back on.
+ 
+ use std::cell::Cell;
++#[cfg(not(feature = "replay"))]
++use std::cell::RefCell;
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Mutex, OnceLock};
+ 
+@@ -147,19 +149,84 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+     };
+     #[cfg(feature = "replay")]
+     let start = out.len();
++    #[cfg(feature = "replay")]
+     let slots = decode(header, words, out);
++    #[cfg(not(feature = "replay"))]
++    let slots = cached_decode(layout, header, words, out);
+     #[cfg(feature = "replay")]
+     replay::record(header, persistent, words, slots, &out[start..]);
+     Some(slots)
+ }
+ 
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
+ struct Layout {
+     count: u16,
+     // Layout bytes +10,+11,+12,+13,+15. Transient fills skip +10 and +12.
+     sizes: [u8; 5],
+ }
+ 
++// The title repeatedly allocates tables from a much smaller set of layouts.
++// Cache only their decoded shape, never descriptor records or host slots.
++// Validate both the header and the original words, so even a reused layout
++// address or a change to the title's memory cannot return stale entries.
++#[cfg(not(feature = "replay"))]
++const LAYOUT_CACHE_SLOTS: usize = 64;
++#[cfg(not(feature = "replay"))]
++const LAYOUT_CACHE_ENTRIES: usize = 32;
++
++#[cfg(not(feature = "replay"))]
++struct DecodedLayout {
++    address: u64,
++    header: Layout,
++    source: [[u8; 4]; LAYOUT_CACHE_ENTRIES],
++    decoded: [u32; LAYOUT_CACHE_ENTRIES],
++    decoded_len: usize,
++}
++
++#[cfg(not(feature = "replay"))]
++impl DecodedLayout {
++    const EMPTY: Self = Self {
++        address: 0,
++        header: Layout { count: 0, sizes: [0; 5] },
++        source: [[0; 4]; LAYOUT_CACHE_ENTRIES],
++        decoded: [0; LAYOUT_CACHE_ENTRIES],
++        decoded_len: 0,
++    };
++}
++
++#[cfg(not(feature = "replay"))]
++thread_local! {
++    static DECODED_LAYOUTS: RefCell<[DecodedLayout; LAYOUT_CACHE_SLOTS]> =
++        const { RefCell::new([const { DecodedLayout::EMPTY }; LAYOUT_CACHE_SLOTS]) };
++}
++
++#[cfg(not(feature = "replay"))]
++fn cached_decode(address: u64, header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
++    if words.is_empty() || words.len() > LAYOUT_CACHE_ENTRIES {
++        return decode(header, words, out);
++    }
++    let index = ((address >> 3) ^ (address >> 13)) as usize & (LAYOUT_CACHE_SLOTS - 1);
++    DECODED_LAYOUTS.with(|cache| {
++        let mut cache = cache.borrow_mut();
++        let slot = &mut cache[index];
++        if slot.address == address && slot.header == header && slot.source[..words.len()] == *words {
++            out.extend_from_slice(&slot.decoded[..slot.decoded_len]);
++            add(N::LayoutCacheHit, 1);
++            return u32::from(header.count);
++        }
++        add(N::LayoutCacheMiss, 1);
++        let start = out.len();
++        let count = decode(header, words, out);
++        let decoded = &out[start..];
++        slot.address = address;
++        slot.header = header;
++        slot.source[..words.len()].copy_from_slice(words);
++        slot.decoded[..decoded.len()].copy_from_slice(decoded);
++        slot.decoded_len = decoded.len();
++        count
++    })
++}
++
+ impl Layout {
+     #[inline]
+     fn runs(self) -> [usize; 3] {
+@@ -473,6 +540,11 @@ pub(crate) enum N {
+     RootViewsSame,
+     RootConstants,
+     RootConstantsSame,
++    /// Repeated layout shapes and exact reusable transient table records.
++    LayoutCacheHit,
++    LayoutCacheMiss,
++    TransientCacheHit,
++    TransientCacheMiss,
+     /// Draws and dispatches dropped for a table nothing described.
+     Dropped,
+     /// Fills whose layout has +10 or +12 set.
+@@ -560,7 +632,8 @@ fn text(v: &[f64; COUNTS]) -> String {
+          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
+          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
+          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
+-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
++         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
++         local descriptor cache: layout hits {:.0}, layout misses {:.0}, transient hits {:.0}, transient eligible misses {:.0}{}",
+         at(N::Fills),
+         at(N::BuiltTransient),
+         at(N::BuiltPersistent),
+@@ -587,6 +660,10 @@ fn text(v: &[f64; COUNTS]) -> String {
+         at(N::RootViewsSame),
+         at(N::RootConstants),
+         at(N::RootConstantsSame),
++        at(N::LayoutCacheHit),
++        at(N::LayoutCacheMiss),
++        at(N::TransientCacheHit),
++        at(N::TransientCacheMiss),
+         carry_check_text(v),
+     )
+ }

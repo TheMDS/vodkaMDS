@@ -343,8 +343,17 @@ impl Detached {
 pub(crate) fn mark_sent(lists: &[Detached], order: &[usize]) {
     // Also required in release builds: once submitted, even a closed
     // repeat placeholder may only return via flight retirement.
-    for &i in order {
-        lists[i].host.sent.store(true, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::queue::submission_audit_enabled() {
+        let mut already_sent = 0;
+        for &i in order {
+            already_sent += u64::from(lists[i].host.sent.swap(true, Relaxed));
+        }
+        crate::queue::audit_host_parts(order.len() as u64, already_sent);
+    } else {
+        for &i in order {
+            lists[i].host.sent.store(true, Relaxed);
+        }
     }
 }
 
@@ -413,6 +422,10 @@ static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
+fn idle_most() -> (usize, u64) {
+    if crate::heaps::lean_retention() { (768, 128 << 20) } else { IDLE_MOST }
+}
+
 /// Keep enough cleared draw states for the observed ~100-list gameplay load,
 /// without inheriting the much larger host-list retention ceiling.
 const SPARE_STATES_MOST: usize = 128;
@@ -439,7 +452,7 @@ fn idle_list(compute: bool) -> Option<crate::host::HostList> {
         idle.indirect[pool] -= excess;
         IDLE_INDIRECT_BYTES[pool].store(idle.indirect[pool], std::sync::atomic::Ordering::Relaxed);
     }
-    if idle.lists[0].len() + idle.lists[1].len() == IDLE_MOST.0 - 1 {
+    if idle.lists[0].len() + idle.lists[1].len() == idle_most().0 - 1 {
         IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
     }
     idle.scratch -= bytes;
@@ -598,14 +611,15 @@ impl Drop for HostLease {
             }
         });
         let kept = idle.lists[0].len() + idle.lists[1].len();
-        if kept < IDLE_MOST.0 && idle.scratch + bytes <= IDLE_MOST.1 {
+        let (most_lists, most_bytes) = idle_most();
+        if kept < most_lists && idle.scratch + bytes <= most_bytes {
             idle.lists[pool].push(Idle(host, bytes, excess));
             if excess != 0 {
                 idle.indirect[pool] += excess;
                 IDLE_INDIRECT_BYTES[pool].store(idle.indirect[pool], std::sync::atomic::Ordering::Relaxed);
             }
             idle.scratch += bytes;
-            if kept + 1 == IDLE_MOST.0 {
+            if kept + 1 == most_lists {
                 IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
             }
         } else {
@@ -906,6 +920,9 @@ fn take_recording(this: This) -> Option<TakenRecording> {
     let mut list = locked_recording(this);
     let again = list.taken;
     let (host, earlier) = list.take_hosts(HostLease::repeat)?;
+    if crate::queue::submission_audit_enabled() {
+        crate::queue::audit_detached_recording(again, again && list.worked);
+    }
     let first = earlier.first().map_or(&host, |part| &part.host);
     if !again {
         list.worked = !first.untouched();
@@ -2756,11 +2773,7 @@ fn count_draws(n: u64) {
         return;
     }
     my_list_counter_shard().draws.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-    if crate::cardzones::times() {
-        for _ in 0..n {
-            crate::framewaits::happened(crate::framewaits::Then::Draw);
-        }
-    }
+    crate::framewaits::happened_many(crate::framewaits::Then::Draw, n);
 }
 
 #[inline]

@@ -1220,16 +1220,49 @@ fn wake_workers(wake_count: usize) {
     }
 }
 
+/// `LARP_THIN_TRACE_MS` threshold in milliseconds for per-submission wall
+/// time diagnostics (`closed_us`, `inline_us`, `sleep_us`, `waits`,
+/// `incomplete`, `other_us`). Local `thin-trace-ms.txt` beside the runtime
+/// overrides the launcher value, following the `ray-tracing.txt` pattern.
+fn local_thin_trace_ms(setting: &str) -> Option<u64> {
+    setting
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+#[cfg(test)]
+mod thin_trace_tests {
+    use super::local_thin_trace_ms;
+
+    #[test]
+    fn local_thin_trace_ms_setting_is_explicit() {
+        assert_eq!(local_thin_trace_ms("\u{feff}5\r\n"), Some(5));
+        assert_eq!(local_thin_trace_ms("10"), Some(10));
+        assert_eq!(local_thin_trace_ms("  20  "), Some(20));
+        assert_eq!(local_thin_trace_ms(""), None);
+        assert_eq!(local_thin_trace_ms("abc"), None);
+    }
+}
+
 /// Optional per-submission wall times. Worker activity can overlap every
 /// interval. This cannot by itself attribute time to the GPU or driver.
 fn trace_us() -> u64 {
     static US: OnceLock<u64> = OnceLock::new();
     *US.get_or_init(|| {
-        std::env::var("LARP_THIN_TRACE_MS")
+        let env_value = std::env::var("LARP_THIN_TRACE_MS");
+        let file_value = std::env::current_exe()
             .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-            .saturating_mul(1_000)
+            .and_then(|exe| std::fs::read_to_string(exe.with_file_name("thin-trace-ms.txt")).ok())
+            .and_then(|s| local_thin_trace_ms(&s));
+        if let Some(ms) = file_value {
+            tracing::info!(ms, "local build: thin-trace-ms.txt overrides LARP_THIN_TRACE_MS");
+            return ms.saturating_mul(1_000);
+        }
+        let ms = env_value.ok().and_then(|raw| raw.trim().parse::<u64>().ok());
+        ms.unwrap_or(0).saturating_mul(1_000)
     })
 }
 

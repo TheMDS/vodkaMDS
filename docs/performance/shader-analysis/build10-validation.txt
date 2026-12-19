@@ -1,0 +1,86 @@
+validator    B:\GTA62\vodka-audit-076\target\sdk\microsoft.windows.sdk.cpp\c\bin\10.0.26100.0\x64\dxil.dll
+containers   39 (0 duplicates skipped)
+programs     39 translated of 39 (135258 IR instructions)
+structured   39 of 39 (110664 vector instructions, 7481 guarded, 0 on opaque masks; branches 2928 per lane, 867 uniform)
+resources    39 of 39 tracked (descriptors 8640 loaded, 21 built, 1043 constant; 4193 scalar accesses; 612 with a computed term)
+  used-resource entries 1121: 0 not traced {}; 0 traced parameters not listed
+I/O          22 of 22 vertex and pixel programs raised (626 interpolations, 31 vertex values; exports {"color": 91, "depth": 1, "null": 13}, 0 still f16 pairs)
+DXIL         22 emitted of 22 vertex and pixel programs; 22 validated, 0 pipelines
+             15 emitted of 15 compute programs; 15 validated, 0 pipelines
+             2 emitted of 2 mesh programs; 2 validated, 0 pipelines
+live quads   12 pixel programs whose killed lanes go on with their quad (19 kills a quad without a live lane leaves at, 8 every lane goes on past; listed with --list); 0 translated with them leaving at the kill, as before
+LDS meetings 1 compute programs whose console waves are two host waves meeting around their LDS accesses: 18 meetings made, 2 left out where no LDS write lies since they met (listed with --list)
+replaced     0 programs by our own code; 0 replacements refused, 0 for programs that do not translate
+B:\GTA62\gpu-audit-batch\containers\06bb6e728c7c99bf.dxbc@0x0 #06bb6e728c7c99bf ~e86ade9f Cs  adds raw view shifts (t253)
+B:\GTA62\gpu-audit-batch\containers\06bb6e728c7c99bf.dxbc@0x0 #06bb6e728c7c99bf ~e86ade9f Cs  validated
+B:\GTA62\gpu-audit-batch\containers\11f05e25425baf60.dxbc@0x0 #11f05e25425baf60 ~84d3dda6 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\19acd330dacc8f32.dxbc@0x0 #19acd330dacc8f32 ~524aca37 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\1d4d2029c33ad76f.dxbc@0x0 #1d4d2029c33ad76f ~cce370dd Ps  validated
+B:\GTA62\gpu-audit-batch\containers\26319e68357cef57.dxbc@0x0 #26319e68357cef57 ~c25db509 Ps  killed lanes go on with their quad: 1 kills a quad without a live lane leaves at, 0 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\26319e68357cef57.dxbc@0x0 #26319e68357cef57 ~c25db509 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\271a87c54ac648a5.dxbc@0x0 #271a87c54ac648a5 ~87eb0470 Ps  killed lanes go on with their quad: 1 kills a quad without a live lane leaves at, 0 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\271a87c54ac648a5.dxbc@0x0 #271a87c54ac648a5 ~87eb0470 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\2fe078146e7045ff.dxbc@0x0 #2fe078146e7045ff ~d177c84a Cs  moves halves as unsigned integers through table places [(1, 24)] (1 accesses)
+B:\GTA62\gpu-audit-batch\containers\2fe078146e7045ff.dxbc@0x0 #2fe078146e7045ff ~d177c84a Cs  takes as a view's slot alone the table entries (table, entry) [(1, 3), (1, 13), (1, 14)]
+B:\GTA62\gpu-audit-batch\containers\2fe078146e7045ff.dxbc@0x0 #2fe078146e7045ff ~d177c84a Cs  validated
+B:\GTA62\gpu-audit-batch\containers\3084ebdc38f9b9ec.dxbc@0x0 #3084ebdc38f9b9ec ~60d7cf2a Ps  killed lanes go on with their quad: 1 kills a quad without a live lane leaves at, 0 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\3084ebdc38f9b9ec.dxbc@0x0 #3084ebdc38f9b9ec ~60d7cf2a Ps  validated
+B:\GTA62\gpu-audit-batch\containers\3b471c122be79b3e.dxbc@0x0 #3b471c122be79b3e ~a7d30d68 Cs  adds raw view shifts (t253)
+B:\GTA62\gpu-audit-batch\containers\3b471c122be79b3e.dxbc@0x0 #3b471c122be79b3e ~a7d30d68 Cs  validated
+B:\GTA62\gpu-audit-batch\containers\3b8e20bfbc47af72.dxbc@0x0 #3b8e20bfbc47af72 ~32a6f340 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\43e24028d4a1faef.dxbc@0x0 #43e24028d4a1faef ~480068f8 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\43fc2af1f70920f1.dxbc@0x0 #43fc2af1f70920f1 ~82b1b58c Ps  killed lanes go on with their quad: 2 kills a quad without a live lane leaves at, 2 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\43fc2af1f70920f1.dxbc@0x0 #43fc2af1f70920f1 ~82b1b58c Ps  validated
+B:\GTA62\gpu-audit-batch\containers\47ec43235084505f.dxbc@0x0 #47ec43235084505f ~784bd11c Ps  killed lanes go on with their quad: 1 kills a quad without a live lane leaves at, 0 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\47ec43235084505f.dxbc@0x0 #47ec43235084505f ~784bd11c Ps  validated
+B:\GTA62\gpu-audit-batch\containers\4adfa13bea1c556a.dxbc@0x0 #4adfa13bea1c556a ~17357b78 Ms  takes as a view's slot alone the table entries (table, entry) [(0, 34), (0, 49)]
+B:\GTA62\gpu-audit-batch\containers\4adfa13bea1c556a.dxbc@0x0 #4adfa13bea1c556a ~17357b78 Ms  validated
+B:\GTA62\gpu-audit-batch\containers\4b3d2c8f7a15e7a1.dxbc@0x0 #4b3d2c8f7a15e7a1 ~98a6c4cf Ps  validated
+B:\GTA62\gpu-audit-batch\containers\4cde906781d9b043.dxbc@0x0 #4cde906781d9b043 ~f77468c7 Ps  killed lanes go on with their quad: 3 kills a quad without a live lane leaves at, 1 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\4cde906781d9b043.dxbc@0x0 #4cde906781d9b043 ~f77468c7 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\577248728544d74b.dxbc@0x0 #577248728544d74b ~d99da872 Cs  takes as a view's slot alone the table entries (table, entry) [(0, 23)]
+B:\GTA62\gpu-audit-batch\containers\577248728544d74b.dxbc@0x0 #577248728544d74b ~d99da872 Cs  validated
+B:\GTA62\gpu-audit-batch\containers\59b1ba494f18c894.dxbc@0x0 #59b1ba494f18c894 ~41576fb6 Ps  killed lanes go on with their quad: 2 kills a quad without a live lane leaves at, 0 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\59b1ba494f18c894.dxbc@0x0 #59b1ba494f18c894 ~41576fb6 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\5a51983c7d66607b.dxbc@0x0 #5a51983c7d66607b ~fbb86947 Cs  moves halves as unsigned integers through table places [(1, 24)] (1 accesses)
+B:\GTA62\gpu-audit-batch\containers\5a51983c7d66607b.dxbc@0x0 #5a51983c7d66607b ~fbb86947 Cs  takes as a view's slot alone the table entries (table, entry) [(1, 3), (1, 15)]
+B:\GTA62\gpu-audit-batch\containers\5a51983c7d66607b.dxbc@0x0 #5a51983c7d66607b ~fbb86947 Cs  validated
+B:\GTA62\gpu-audit-batch\containers\64ea0f3428db6a24.dxbc@0x0 #64ea0f3428db6a24 ~8549d3f7 Ps  killed lanes go on with their quad: 1 kills a quad without a live lane leaves at, 1 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\64ea0f3428db6a24.dxbc@0x0 #64ea0f3428db6a24 ~8549d3f7 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\6539386abadf88c7.dxbc@0x0 #6539386abadf88c7 ~f7ba69db Ps  killed lanes go on with their quad: 1 kills a quad without a live lane leaves at, 1 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\6539386abadf88c7.dxbc@0x0 #6539386abadf88c7 ~f7ba69db Ps  validated
+B:\GTA62\gpu-audit-batch\containers\764ca63daec9c616.dxbc@0x0 #764ca63daec9c616 ~45e05983 Cs  adds raw view shifts (t253)
+B:\GTA62\gpu-audit-batch\containers\764ca63daec9c616.dxbc@0x0 #764ca63daec9c616 ~45e05983 Cs  validated
+B:\GTA62\gpu-audit-batch\containers\818a9a0ec6a53abb.dxbc@0x0 #818a9a0ec6a53abb ~3c69dde6 Ps  takes as a view's slot alone the table entries (table, entry) [(0, 20), (0, 82), (0, 110), (0, 143), (0, 160)]
+B:\GTA62\gpu-audit-batch\containers\818a9a0ec6a53abb.dxbc@0x0 #818a9a0ec6a53abb ~3c69dde6 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\8bbcbda6008eaa37.dxbc@0x0 #8bbcbda6008eaa37 ~c03454dc Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-batch\containers\8bbcbda6008eaa37.dxbc@0x0 #8bbcbda6008eaa37 ~c03454dc Cs  validated
+B:\GTA62\gpu-audit-batch\containers\9146291b38ea9ce1.dxbc@0x0 #9146291b38ea9ce1 ~6370140d Cs  validated
+B:\GTA62\gpu-audit-batch\containers\915ed81ea580a276.dxbc@0x0 #915ed81ea580a276 ~dc06b019 Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-batch\containers\915ed81ea580a276.dxbc@0x0 #915ed81ea580a276 ~dc06b019 Cs  validated
+B:\GTA62\gpu-audit-batch\containers\93cbd0fbe56c13e3.dxbc@0x0 #93cbd0fbe56c13e3 ~3afc781d Cs  validated
+B:\GTA62\gpu-audit-batch\containers\9b330a4c15bc3e97.dxbc@0x0 #9b330a4c15bc3e97 ~f3d298be Ms  takes as a view's slot alone the table entries (table, entry) [(0, 94), (1, 0)]
+B:\GTA62\gpu-audit-batch\containers\9b330a4c15bc3e97.dxbc@0x0 #9b330a4c15bc3e97 ~f3d298be Ms  validated
+B:\GTA62\gpu-audit-batch\containers\b0e293b1b8fa5a77.dxbc@0x0 #b0e293b1b8fa5a77 ~69aeffd0 Ps  killed lanes go on with their quad: 1 kills a quad without a live lane leaves at, 0 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\b0e293b1b8fa5a77.dxbc@0x0 #b0e293b1b8fa5a77 ~69aeffd0 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\b37565055f2f7d3b.dxbc@0x0 #b37565055f2f7d3b ~26b74fe9 Ps  killed lanes go on with their quad: 3 kills a quad without a live lane leaves at, 1 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\b37565055f2f7d3b.dxbc@0x0 #b37565055f2f7d3b ~26b74fe9 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\be6ce5d849d51127.dxbc@0x0 #be6ce5d849d51127 ~1a9a4866 Cs  validated
+B:\GTA62\gpu-audit-batch\containers\d4f7cbbbf181e452.dxbc@0x0 #d4f7cbbbf181e452 ~8ad5df26 Ps  takes as a view's slot alone the table entries (table, entry) [(0, 147)]
+B:\GTA62\gpu-audit-batch\containers\d4f7cbbbf181e452.dxbc@0x0 #d4f7cbbbf181e452 ~8ad5df26 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\d9fcb8a4425fc59b.dxbc@0x0 #d9fcb8a4425fc59b ~0b10d77c Ps  killed lanes go on with their quad: 2 kills a quad without a live lane leaves at, 2 every lane goes on past
+B:\GTA62\gpu-audit-batch\containers\d9fcb8a4425fc59b.dxbc@0x0 #d9fcb8a4425fc59b ~0b10d77c Ps  validated
+B:\GTA62\gpu-audit-batch\containers\f23ac5187c49056a.dxbc@0x0 #f23ac5187c49056a ~48acd188 Ps  takes as a view's slot alone the table entries (table, entry) [(0, 27), (0, 67)]
+B:\GTA62\gpu-audit-batch\containers\f23ac5187c49056a.dxbc@0x0 #f23ac5187c49056a ~48acd188 Ps  validated
+B:\GTA62\gpu-audit-batch\containers\fb93cb23cbe58dc0.dxbc@0x0 #fb93cb23cbe58dc0 ~0e0729fd Ps  validated
+B:\GTA62\gpu-audit-batch\containers\fd46520032208bed.dxbc@0x0 #fd46520032208bed ~6633404e Cs  LDS meetings: 18 made, 2 left out
+B:\GTA62\gpu-audit-batch\containers\fd46520032208bed.dxbc@0x0 #fd46520032208bed ~6633404e Cs  validated
+B:\GTA62\gpu-audit-graphics-compute\26cf79a814c4a7c8.dxbc@0x0 #26cf79a814c4a7c8 ~ddaf0efb Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-graphics-compute\26cf79a814c4a7c8.dxbc@0x0 #26cf79a814c4a7c8 ~ddaf0efb Cs  validated
+B:\GTA62\gpu-audit-graphics-compute\5d31643ffcd84085.dxbc@0x0 #5d31643ffcd84085 ~77505199 Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-graphics-compute\5d31643ffcd84085.dxbc@0x0 #5d31643ffcd84085 ~77505199 Cs  validated
+B:\GTA62\gpu-audit-graphics-compute\e5008781a83e9e6d.dxbc@0x0 #e5008781a83e9e6d ~e0ddca18 Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-graphics-compute\e5008781a83e9e6d.dxbc@0x0 #e5008781a83e9e6d ~e0ddca18 Cs  validated
+local build: performance experiment LARP_SUBMIT_AHEAD=1
+local build: performance experiment LARP_SUBMISSION_AUDIT=1
+local build: shader-profiles.txt active (3 specific profiles, wildcard=false)

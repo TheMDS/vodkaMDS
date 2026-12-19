@@ -272,7 +272,44 @@ enum Console {
     SeriesS,
 }
 
+/// Apply local, explicitly selected performance experiments before the
+/// translator or runtime worker pools are initialized. The launcher need
+/// not know these switches; the existing shader settings digest sees them.
+#[cfg(windows)]
+fn local_performance_experiments() {
+    let command = std::env::args().nth(1);
+    if !matches!(command.as_deref(), Some("run" | "prepare-shaders" | "translate")) {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(text) = std::fs::read_to_string(exe.with_file_name("performance-experiments.txt")) else { return };
+    const FLAGS: &[&str] = &[
+        "LARP_LIGHTING_GATES", "LARP_WAVE_FAST_SKIP", "LARP_LOOP_LIGHTING_GATES", "LARP_PIXEL_WAVE_SKIP",
+        "LARP_AGGRESSIVE_MATERIAL_GATES", "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT",
+        "LARP_SUBMIT_AHEAD", "LARP_SUBMISSION_AUDIT", "LARP_COMPUTE_MIGRATION_AUDIT",
+        "LARP_LEAN_RETENTION", "LARP_CARD_COPY_COALESCE", "LARP_DESCRIPTOR_CONTENT_CACHE",
+    ];
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let (name, value) = (name.trim(), value.trim());
+        if !FLAGS.contains(&name) || !matches!(value, "0" | "1") {
+            eprintln!("local build: ignored unknown or invalid performance experiment {name}");
+            continue;
+        }
+        if std::env::var_os(name).is_none() {
+            // SAFETY: this is Windows, before the application initializes
+            // logging, the translator or any runtime worker pools.
+            unsafe { std::env::set_var(name, value) };
+            eprintln!("local build: performance experiment {name}={value}");
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    local_performance_experiments();
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();

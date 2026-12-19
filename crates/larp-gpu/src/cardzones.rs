@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -113,10 +113,54 @@ pub(crate) fn times() -> bool {
     times_init(&ON)
 }
 
+/// `LARP_CARD_TIMES` set as sums by what ran (`1`/`on`/`true`/`yes`),
+/// read once before the first report. Local `card-times.txt` beside the
+/// runtime overrides the launcher value, following the `ray-tracing.txt`
+/// pattern.
+fn local_card_times(setting: &str) -> Option<bool> {
+    match setting.trim().trim_start_matches('\u{feff}').trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod card_times_tests {
+    use super::local_card_times;
+
+    #[test]
+    fn local_card_times_setting_is_explicit() {
+        assert_eq!(local_card_times("\u{feff}1\r\n"), Some(true));
+        assert_eq!(local_card_times("on"), Some(true));
+        assert_eq!(local_card_times("true"), Some(true));
+        assert_eq!(local_card_times("yes"), Some(true));
+        assert_eq!(local_card_times("0"), Some(false));
+        assert_eq!(local_card_times("off"), Some(false));
+        assert_eq!(local_card_times("false"), Some(false));
+        assert_eq!(local_card_times("no"), Some(false));
+        assert_eq!(local_card_times(""), None);
+        assert_eq!(local_card_times("maybe"), None);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn times_init(on: &OnceLock<bool>) -> bool {
-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
+    *on.get_or_init(|| {
+        let env_value = std::env::var("LARP_CARD_TIMES");
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(setting) = std::fs::read_to_string(exe.with_file_name("card-times.txt"))
+        {
+            if let Some(mode) = local_card_times(&setting) {
+                tracing::info!(mode, "local build: card-times.txt overrides LARP_CARD_TIMES");
+                return mode;
+            } else {
+                tracing::warn!("local build: expected 0 or 1 in card-times.txt, using environment value");
+            }
+        }
+        env_value.is_ok_and(|value| !value.is_empty() && value != "0")
+    })
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -461,14 +505,30 @@ pub(crate) const WAIT_FETCH: u8 = 4;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
-static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+static WAITS: [AtomicU16; 2] = [const { AtomicU16::new(0) }; 2];
 
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
     if times() {
-        WAITS[queue].fetch_or(what, Ordering::Relaxed);
+        WAITS[queue].fetch_or(u16::from(what), Ordering::Relaxed);
     }
+}
+
+/// Tag the other-queue fence wait with its reason, in the same atomic as
+/// the existing wait flags so the reason travels with the next submission.
+pub(crate) fn behind_other(queue: usize, why: usize) {
+    if times() {
+        let reason = 1u16 << (why + 3);
+        WAITS[queue].fetch_or(u16::from(WAIT_OTHER) | reason, Ordering::Relaxed);
+    }
+}
+
+fn other_reason_name(mask: u8) -> String {
+    ["title fence", "shared resource", "layer sends", "untracked resource", "setup list", "relay fetch"]
+        .into_iter().enumerate()
+        .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(name))
+        .collect::<Vec<_>>().join(" + ")
 }
 
 /// What a submission stood behind, for the report: the waits `behind`
@@ -492,16 +552,21 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    other_reasons: u8,
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let clock = host.queue_clock(queue).map_or(0, |(now, _)| now);
+        let waits = WAITS[queue].swap(0, Ordering::Relaxed);
         Sending {
-            submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
-            behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            submission,
+            clock,
+            behind: (waits & 7) as u8,
+            other_reasons: ((waits >> 3) & 0x3f) as u8,
         }
     }
 }
@@ -509,7 +574,7 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, other_reasons: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -614,7 +679,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent });
+        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent }, None);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -660,11 +725,11 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     if !on() {
         return;
     }
-    landed_on(queue, &list.zones, sent);
+    landed_on(queue, &list.zones, sent, Some(list));
 }
 
 /// [`landed`] for a list whose marks are `zones`.
-fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
+fn landed_on(queue: usize, zones: &OnList, sent: Sending, list: Option<&HostList>) {
     let m = zones.marks();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
@@ -673,7 +738,7 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, t);
+        sum(queue, &m.marks, t, list);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -726,12 +791,40 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// A profile of lists with compute marks, separating lists that also
+/// contain draw marks. No-draw marks are only candidates for inspection:
+/// a direct list may still contain graphics-only barriers or other work.
+#[derive(Default)]
+struct ComputeLists {
+    no_draw_lists: u64,
+    mixed_lists: u64,
+    no_draw_ticks: u64,
+    mixed_ticks: u64,
+    scope_ticks: std::collections::HashMap<&'static str, u64>,
+    migration_counts: [u64; 7],
+    migration_ticks: [u64; 7],
+}
+
+static COMPUTE_LISTS: [Mutex<Option<ComputeLists>>; 2] = [const { Mutex::new(None) }; 2];
+
 /// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+fn migration_audit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COMPUTE_MIGRATION_AUDIT").is_ok_and(|v| v == "1"))
+}
+
+fn sum(queue: usize, marks: &[Mark], t: &[u64], list: Option<&HostList>) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
+    let mut compute_ticks = 0u64;
+    let mut has_draw = false;
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        if mark.name.starts_with("compute ") {
+            compute_ticks = compute_ticks.saturating_add(ticks);
+        } else if mark.name.starts_with(DRAWS) {
+            has_draw = true;
+        }
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -739,6 +832,34 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+    }
+    if compute_ticks != 0 {
+        let mut stats = COMPUTE_LISTS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let stats = stats.get_or_insert_with(Default::default);
+        if has_draw {
+            stats.mixed_lists += 1;
+            stats.mixed_ticks += compute_ticks;
+        } else {
+            stats.no_draw_lists += 1;
+            stats.no_draw_ticks += compute_ticks;
+            if queue == crate::queues::GRAPHICS && migration_audit() && let Some(list) = list {
+                let flags = list.migration_blockers();
+                for (i, present) in flags.into_iter().enumerate() {
+                    if present {
+                        stats.migration_counts[i] += 1;
+                        stats.migration_ticks[i] += compute_ticks;
+                    }
+                }
+                if !flags.into_iter().any(|flag| flag) {
+                    stats.migration_counts[6] += 1;
+                    stats.migration_ticks[6] += compute_ticks;
+                }
+            }
+        }
+        for (k, mark) in marks.iter().enumerate().filter(|(_, mark)| mark.name.starts_with("compute ")) {
+            let scope = mark.scope.unwrap_or("unscoped");
+            *stats.scope_ticks.entry(scope).or_default() += t[k + 1].saturating_sub(t[k]);
+        }
     }
 }
 
@@ -782,6 +903,9 @@ struct Gaps {
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
     sent_behind: [Sum; 8],
+    // Sent-gap time tagged with the complete mask of cross-queue wait
+    // reasons. A gap can include other waits and driver overhead too.
+    sent_other_reasons: std::collections::BTreeMap<u8, Sum>,
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
@@ -838,6 +962,9 @@ fn between(queue: usize, late: u64) -> Gaps {
                 gaps.sent.add(s.start - cut);
                 let behind = usize::from(s.sent.behind & 7);
                 gaps.sent_behind[behind].add(s.start - cut);
+                if s.sent.other_reasons != 0 && s.start > cut {
+                    gaps.sent_other_reasons.entry(s.sent.other_reasons).or_default().add(s.start - cut);
+                }
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
@@ -877,11 +1004,13 @@ pub(crate) fn report() {
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
+    let mut categories = [[0.0; 4]; 2];
     // The draws again by the program of their last stage: one pixel
     // program is in many pipelines, each too light for the forty.
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut other_stood: Vec<String> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
@@ -894,7 +1023,16 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        let mut compute_programs = Vec::new();
         for (name, s) in &sums {
+            let kind = if name.starts_with(DRAWS) { 0 }
+                else if name.starts_with("compute ") { 1 }
+                else if name.starts_with("layer:") { 2 }
+                else { 3 };
+            categories[queue][kind] += ms(s.ticks) / frames;
+            if kind == 1 {
+                compute_programs.push((name.as_str(), ms(s.ticks) / frames));
+            }
             #[cfg(feature = "replay")]
             if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
                 tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
@@ -902,6 +1040,28 @@ pub(crate) fn report() {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
+            }
+        }
+        compute_programs.sort_by(|a, b| b.1.total_cmp(&a.1));
+        if !compute_programs.is_empty() {
+            let top = compute_programs.iter().take(30)
+                .map(|(name, time)| format!("{name} {time:.3}"))
+                .collect::<Vec<_>>().join("; ");
+            tracing::info!("GPU compute programs (LARP_CARD_TIMES), {} queue, per frame over {frames:.0} frames: {top}", crate::queues::name(queue));
+        }
+        let lists = COMPUTE_LISTS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(stats) = lists {
+            let mut scopes = stats.scope_ticks.into_iter().collect::<Vec<_>>();
+            scopes.sort_by_key(|(_, ticks)| std::cmp::Reverse(*ticks));
+            let top = scopes.iter().take(20).map(|(scope, ticks)| format!("{scope} {:.3}", ms(*ticks) / frames))
+                .collect::<Vec<_>>().join("; ");
+            tracing::info!("GPU compute list composition (LARP_CARD_TIMES), {} queue, per frame over {frames:.0} frames: no-draw-mark lists {:.2} ({:.3} ms compute), mixed draw/compute lists {:.2} ({:.3} ms compute); compute by recorded scope: {top}",
+                crate::queues::name(queue), stats.no_draw_lists as f64 / frames, ms(stats.no_draw_ticks) / frames,
+                stats.mixed_lists as f64 / frames, ms(stats.mixed_ticks) / frames);
+            if queue == crate::queues::GRAPHICS && migration_audit() {
+                let labels = ["graphics state", "layout transitions", "named textures", "readback/value writes", "CPU deferred work", "setup sync/RT", "none of these observed"];
+                let details = labels.iter().enumerate().map(|(i, label)| format!("{label}: {:.2} lists, {:.3} ms compute", stats.migration_counts[i] as f64 / frames, ms(stats.migration_ticks[i]) / frames)).collect::<Vec<_>>().join("; ");
+                tracing::info!("GPU compute migration audit (overlapping categories, non-draw graphics lists, {frames:.0} frames): {details}");
             }
         }
         all.extend(
@@ -936,6 +1096,10 @@ pub(crate) fn report() {
             }
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
         }
+        for (mask, s) in gaps.sent_other_reasons {
+            other_stood.push(format!("{}: {} {:.3} ms in {:.1} stretches", crate::queues::name(queue),
+                other_reason_name(mask), ms(s.ticks) / frames, s.stretches as f64 / frames));
+        }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.
         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
@@ -969,6 +1133,14 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    tracing::info!(
+        "GPU work by category (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics draws {:.3} ms, compute {:.3} ms, layer {:.3} ms, other {:.3} ms; compute queue draws {:.3} ms, compute {:.3} ms, layer {:.3} ms, other {:.3} ms",
+        categories[0][0], categories[0][1], categories[0][2], categories[0][3],
+        categories[1][0], categories[1][1], categories[1][2], categories[1][3]
+    );
+    if !other_stood.is_empty() {
+        tracing::info!("GPU submission gaps by cross-queue dependency reason (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}", other_stood.join("; "));
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

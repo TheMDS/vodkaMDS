@@ -94,11 +94,17 @@ fn now() -> u64 {
 
 /// `what` happens now.
 pub(crate) fn happened(what: Then) {
-    if !crate::cardzones::times() {
+    happened_many(what, 1);
+}
+
+/// A completed recording chunk reports its draws together. They share the
+/// chunk's reporting instant; sample the clock and update the bucket once.
+pub(crate) fn happened_many(what: Then, count: u64) {
+    if count == 0 || !crate::cardzones::times() {
         return;
     }
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
-    AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(1, Relaxed);
+    AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(count, Relaxed);
 }
 
 /// Per [`Call`] since the last report: calls, their microseconds, the

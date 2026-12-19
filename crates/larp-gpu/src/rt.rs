@@ -199,11 +199,39 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+// Local build only. The stock launcher always supplies "hardware".
+// Read once, before the first RT allocation. Never switch live resources.
+fn local_rt_mode(setting: &str) -> Option<&'static str> {
+    match setting.trim().trim_start_matches('\u{feff}').trim().to_ascii_lowercase().as_str() {
+        "off" => Some("off"),
+        "hardware" => Some("hardware"),
+        _ => None,
+    }
+}
+
+#[test]
+fn local_rt_setting_is_explicit() {
+    assert_eq!(local_rt_mode("\u{feff} OFF\r\n"), Some("off"));
+    assert_eq!(local_rt_mode("hardware"), Some("hardware"));
+    assert_eq!(local_rt_mode(""), None);
+    assert_eq!(local_rt_mode("of"), None);
+}
+
 /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
 fn off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| {
-        let value = std::env::var("LARP_RT").unwrap_or_default();
+        let mut value = std::env::var("LARP_RT").unwrap_or_default();
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(setting) = std::fs::read_to_string(exe.with_file_name("ray-tracing.txt"))
+        {
+            if let Some(mode) = local_rt_mode(&setting) {
+                tracing::info!(mode, "local build: ray-tracing.txt overrides launcher RT selection");
+                value = mode.to_owned();
+            } else {
+                tracing::warn!("local build: expected off or hardware in ray-tracing.txt, using launcher value");
+            }
+        }
         match value.trim().to_ascii_lowercase().as_str() {
             "off" => {
                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");

@@ -1,0 +1,12 @@
+[
+  {
+    "id": "8bbcbda6008eaa37",
+    "stage": "compute",
+    "profile": "Standard",
+    "base_ir": 4610,
+    "candidate_ir": 4128,
+    "base_raw": 31,
+    "candidate_raw": 31,
+    "score": 0.22243356441363368
+  }
+]

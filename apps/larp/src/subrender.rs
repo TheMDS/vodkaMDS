@@ -4241,7 +4241,11 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
 
         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`
         //    hook, known title TLS index, and byte-verified `safe_free_phase`.
-        let splits_eligible = exec_ok && tls_ok && RUN_PHASES.load(Ordering::Acquire) != 0;
+        let run_phases_ready = RUN_PHASES.load(Ordering::Acquire) != 0;
+        let splits_eligible = exec_ok && tls_ok && run_phases_ready;
+        if (want_light_split || want_p11_split) && !splits_eligible {
+            tracing::info!(exec_ok, tls_ok, run_phases_ready, "subrender splits: prerequisites missing, splits disabled");
+        }
         let free_ok = if splits_eligible && (want_light_split || want_p11_split) {
             match verify_byte_checks(base, &FREE_PHASE_CHECKS) {
                 Ok(()) => match larp_loader::detour(

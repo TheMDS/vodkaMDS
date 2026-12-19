@@ -1,0 +1,218 @@
+[
+  {
+    "stage": "pixel",
+    "id": "3b8e20bfbc47af72",
+    "selection_score": 0.7060354563835934,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "64ea0f3428db6a24",
+    "selection_score": 0.6022389514731369,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "6539386abadf88c7",
+    "selection_score": 0.4974760976314272,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "3084ebdc38f9b9ec",
+    "selection_score": 0.4568319612940497,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "d9fcb8a4425fc59b",
+    "selection_score": 0.40789204217215486,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "915ed81ea580a276",
+    "selection_score": 0.35844872905834785,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "43fc2af1f70920f1",
+    "selection_score": 0.3074840410167533,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "19acd330dacc8f32",
+    "selection_score": 0.3038595465049104,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "fb93cb23cbe58dc0",
+    "selection_score": 0.29400657134604274,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "43e24028d4a1faef",
+    "selection_score": 0.27349458405545923,
+    "replacement": false
+  },
+  {
+    "stage": "mesh",
+    "id": "9b330a4c15bc3e97",
+    "selection_score": 0.22827202484113232,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "b0e293b1b8fa5a77",
+    "selection_score": 0.2256718659734258,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "8bbcbda6008eaa37",
+    "selection_score": 0.22243356441363368,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "d4f7cbbbf181e452",
+    "selection_score": 0.2022852397458116,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "47ec43235084505f",
+    "selection_score": 0.1797598209127672,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "fd46520032208bed",
+    "selection_score": 0.15716067302137493,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "be6ce5d849d51127",
+    "selection_score": 0.1547650924321202,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "59b1ba494f18c894",
+    "selection_score": 0.1472813402657423,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "1d4d2029c33ad76f",
+    "selection_score": 0.13184943674176772,
+    "replacement": false
+  },
+  {
+    "stage": "mesh",
+    "id": "4adfa13bea1c556a",
+    "selection_score": 0.1307749855574812,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "4cde906781d9b043",
+    "selection_score": 0.12911878971692664,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "26319e68357cef57",
+    "selection_score": 0.12590836221837087,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "3b471c122be79b3e",
+    "selection_score": 0.10424292316580012,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "11f05e25425baf60",
+    "selection_score": 0.10050418833044485,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "9146291b38ea9ce1",
+    "selection_score": 0.09461135181975736,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "b37565055f2f7d3b",
+    "selection_score": 0.09186994511842866,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "4b3d2c8f7a15e7a1",
+    "selection_score": 0.09171425476603122,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "271a87c54ac648a5",
+    "selection_score": 0.08789225880993645,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "f23ac5187c49056a",
+    "selection_score": 0.08483542749855574,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "764ca63daec9c616",
+    "selection_score": 0.08323757943385326,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "2fe078146e7045ff",
+    "selection_score": 0.08214283651068748,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "06bb6e728c7c99bf",
+    "selection_score": 0.07623194685153092,
+    "replacement": false
+  },
+  {
+    "stage": "pixel",
+    "id": "818a9a0ec6a53abb",
+    "selection_score": 0.07571772097053726,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "5a51983c7d66607b",
+    "selection_score": 0.07230618139803582,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "577248728544d74b",
+    "selection_score": 0.06946504910456383,
+    "replacement": false
+  },
+  {
+    "stage": "compute",
+    "id": "93cbd0fbe56c13e3",
+    "selection_score": 0.06568284228769497,
+    "replacement": false
+  }
+]

@@ -1,0 +1,20 @@
+validator    B:\GTA62\vodka-audit-076\target\sdk\microsoft.windows.sdk.cpp\c\bin\10.0.26100.0\x64\dxil.dll
+containers   3 (0 duplicates skipped)
+programs     3 translated of 3 (8810 IR instructions)
+structured   3 of 3 (6853 vector instructions, 190 guarded, 0 on opaque masks; branches 178 per lane, 58 uniform)
+resources    3 of 3 tracked (descriptors 732 loaded, 0 built, 113 constant; 417 scalar accesses; 21 with a computed term)
+  used-resource entries 193: 0 not traced {}; 0 traced parameters not listed
+I/O          0 of 0 vertex and pixel programs raised (0 interpolations, 0 vertex values; exports {}, 0 still f16 pairs)
+DXIL         0 emitted of 0 vertex and pixel programs; 0 validated, 0 pipelines
+             3 emitted of 3 compute programs; 3 validated, 0 pipelines
+             0 emitted of 0 mesh programs; 0 validated, 0 pipelines
+live quads   0 pixel programs whose killed lanes go on with their quad (0 kills a quad without a live lane leaves at, 0 every lane goes on past; listed with --list); 0 translated with them leaving at the kill, as before
+LDS meetings 0 compute programs whose console waves are two host waves meeting around their LDS accesses: 0 meetings made, 0 left out where no LDS write lies since they met (listed with --list)
+replaced     0 programs by our own code; 0 replacements refused, 0 for programs that do not translate
+B:\GTA62\gpu-audit-graphics-compute\26cf79a814c4a7c8.dxbc@0x0 #26cf79a814c4a7c8 ~ddaf0efb Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-graphics-compute\26cf79a814c4a7c8.dxbc@0x0 #26cf79a814c4a7c8 ~ddaf0efb Cs  validated
+B:\GTA62\gpu-audit-graphics-compute\5d31643ffcd84085.dxbc@0x0 #5d31643ffcd84085 ~77505199 Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-graphics-compute\5d31643ffcd84085.dxbc@0x0 #5d31643ffcd84085 ~77505199 Cs  validated
+B:\GTA62\gpu-audit-graphics-compute\e5008781a83e9e6d.dxbc@0x0 #e5008781a83e9e6d ~e0ddca18 Cs  takes as a view's slot alone the table entries (table, entry) [(1, 16), (1, 17)]
+B:\GTA62\gpu-audit-graphics-compute\e5008781a83e9e6d.dxbc@0x0 #e5008781a83e9e6d ~e0ddca18 Cs  validated
+local build: shader-profiles.txt active (3 specific profiles, wildcard=false)

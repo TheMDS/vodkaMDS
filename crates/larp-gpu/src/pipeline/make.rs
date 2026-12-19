@@ -57,7 +57,9 @@ const TIER_PREDICTED: u8 = 4;
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadNoDepthMode {
-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
+    /// Draw history plus only the bounded cut and sibling predictions.
+    Balanced,
+    /// Native Windows auto policy: preload previously drawn/bake/cull pipelines
     /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
     /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
     /// RAM/commit headroom drops below the safety floor.
@@ -87,6 +89,7 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
         return default;
     }
     match s.as_str() {
+        "balanced" => PreloadNoDepthMode::Balanced,
         "auto" | "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
             PreloadNoDepthMode::Auto
         }
@@ -97,10 +100,18 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
         _ => {
             tracing::warn!(
                 value = raw,
-                "LARP_PRELOAD_NO_DEPTH: unrecognized value (expected auto, shadows, all, force, drawn, or off); using default"
+                "LARP_PRELOAD_NO_DEPTH: unrecognized value (expected balanced, auto, shadows, all, force, drawn, or off); using default"
             );
             default
         }
+    }
+}
+
+// "drawn" restores Build 2. "auto" restores the stock Windows policy.
+fn memory_preload_mode(value: Option<&str>, wine: bool) -> PreloadNoDepthMode {
+    match value.map(str::trim) {
+        None | Some("") => PreloadNoDepthMode::Balanced,
+        explicit => parse_preload_no_depth_mode(explicit, wine),
     }
 }
 
@@ -108,7 +119,7 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
+        let mode = memory_preload_mode(env.as_deref(), crate::host::on_wine());
         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
         mode
     })
@@ -125,8 +136,9 @@ const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
 fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
     match (mode, tier) {
         (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
-        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Drawn, _) => None,
+        (PreloadNoDepthMode::Drawn | PreloadNoDepthMode::Balanced, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Balanced, TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Drawn | PreloadNoDepthMode::Balanced, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, _) => None,
@@ -1743,25 +1755,27 @@ fn cut_limit<'a>(
     }
 }
 
-// Keep the two experiments independent and opt-in. The old drawn-only,
-// off and explicit broad modes retain their existing semantics.
+// Balanced enables both predictors, but never the whole shadow tier.
+// Each predictor still accepts an explicit zero to disable it independently.
 #[derive(Clone, Copy, Default)]
 struct Predictions {
     cuts: bool,
     siblings: bool,
 }
 
+fn prediction_plan(mode: PreloadNoDepthMode, cuts: Option<bool>, siblings: Option<bool>) -> Predictions {
+    if !matches!(mode, PreloadNoDepthMode::Auto | PreloadNoDepthMode::Balanced) {
+        return Predictions::default();
+    }
+    let default = mode == PreloadNoDepthMode::Balanced;
+    Predictions { cuts: cuts.unwrap_or(default), siblings: siblings.unwrap_or(default) }
+}
+
 fn predictions() -> Predictions {
     static PLAN: OnceLock<Predictions> = OnceLock::new();
     *PLAN.get_or_init(|| {
-        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-        let cuts = enabled("LARP_CUT_PSO_PRELOAD");
-        let siblings = enabled("LARP_WARM_SIBLINGS");
-        if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
-            Predictions { cuts, siblings }
-        } else {
-            Predictions::default()
-        }
+        let enabled = |name| std::env::var_os(name).map(|v| v == "1");
+        prediction_plan(preload_no_depth_mode(), enabled("LARP_CUT_PSO_PRELOAD"), enabled("LARP_WARM_SIBLINGS"))
     })
 }
 
@@ -1777,12 +1791,12 @@ fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figu
         && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
 }
 
-fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
+fn mark_prediction(p: &Pending, include_shadow_cuts: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
     if p.computes() || p.base.is_some() {
         return;
     }
     let tier = p.preload_tier();
-    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!lazy && tier == TIER_NO_DEPTH_SHADOW) {
+    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!include_shadow_cuts && tier == TIER_NO_DEPTH_SHADOW) {
         return;
     }
     let limit = if cuts {
@@ -1841,7 +1855,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if !p.computes() && prior_draws().contains(p.key()) {
         p.mark_preload_drawn();
     } else if plan.cuts {
-        mark_prediction(&p, lazy, true, false, &CUTS);
+        let selective = lazy || preload_no_depth_mode() == PreloadNoDepthMode::Balanced;
+        mark_prediction(&p, selective, true, false, &CUTS);
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
@@ -1933,6 +1948,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         }
         let predict = (plan.cuts || plan.siblings)
             && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
+        let selective = lazy || preload_no_depth_mode() == PreloadNoDepthMode::Balanced;
+        tracing::info!(cuts = plan.cuts, siblings = plan.siblings, predict, "pipelines: prediction replay admission");
         if lazy && !replay_drawn && !predict {
             tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
             return;
@@ -2001,7 +2018,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                 drawn_marked += 1;
             } else if predict {
                 let sibling = siblings.contains(p.key());
-                mark_prediction(&p, lazy, plan.cuts, sibling, &CUTS);
+                mark_prediction(&p, selective, plan.cuts, sibling, &CUTS);
                 if sibling && p.preload_tier() == TIER_PREDICTED {
                     related_preloads += 1;
                 }
@@ -5132,6 +5149,29 @@ mod tests {
                 Some((floor - 1, floor))
             }
         }));
+    }
+
+    #[test]
+    fn balanced_profile_keeps_history_and_only_bounded_predictions() {
+        for value in [None, Some("  ")] {
+            let mode = memory_preload_mode(value, false);
+            assert_eq!(preload_floor_for(mode, TIER_DRAWN), Some(PRELOAD_DRAWN_FLOOR_BYTES));
+            assert_eq!(preload_floor_for(mode, TIER_NO_DEPTH_SHADOW), None);
+            assert_eq!(preload_floor_for(mode, TIER_NO_DEPTH_OTHER), None);
+            assert_eq!(preload_floor_for(mode, TIER_PREDICTED), Some(PRELOAD_UNSEEN_FLOOR_BYTES));
+            let plan = prediction_plan(mode, None, None);
+            assert!(plan.cuts && plan.siblings);
+        }
+        let mode = memory_preload_mode(Some("drawn"), false);
+        assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
+        assert_eq!(preload_floor_for(mode, TIER_DRAWN), Some(PRELOAD_DRAWN_FLOOR_BYTES));
+        assert!(!prediction_plan(mode, Some(true), Some(true)).cuts);
+        let plan = prediction_plan(PreloadNoDepthMode::Balanced, Some(false), None);
+        assert!(!plan.cuts && plan.siblings);
+        let stock = prediction_plan(PreloadNoDepthMode::Auto, None, None);
+        assert!(!stock.cuts && !stock.siblings);
+        assert_eq!(memory_preload_mode(Some("auto"), false), PreloadNoDepthMode::Auto);
+        assert_eq!(memory_preload_mode(Some("off"), false), PreloadNoDepthMode::Off);
     }
 
     #[test]

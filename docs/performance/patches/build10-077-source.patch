@@ -1,0 +1,1334 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 2c39ee0..1d7054b 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -272,7 +272,43 @@ enum Console {
+     SeriesS,
+ }
+ 
++/// Apply local, explicitly selected performance experiments before the
++/// translator or runtime worker pools are initialized. The launcher need
++/// not know these switches; the existing shader settings digest sees them.
++#[cfg(windows)]
++fn local_performance_experiments() {
++    let command = std::env::args().nth(1);
++    if !matches!(command.as_deref(), Some("run" | "prepare-shaders" | "translate")) {
++        return;
++    }
++    let Ok(exe) = std::env::current_exe() else { return };
++    let Ok(text) = std::fs::read_to_string(exe.with_file_name("performance-experiments.txt")) else { return };
++    const FLAGS: &[&str] = &[
++        "LARP_LIGHTING_GATES", "LARP_WAVE_FAST_SKIP", "LARP_LOOP_LIGHTING_GATES", "LARP_PIXEL_WAVE_SKIP",
++        "LARP_AGGRESSIVE_MATERIAL_GATES", "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT",
++        "LARP_SUBMIT_AHEAD", "LARP_SUBMISSION_AUDIT",
++    ];
++    for line in text.lines() {
++        let line = line.split('#').next().unwrap_or("").trim();
++        if line.is_empty() { continue; }
++        let Some((name, value)) = line.split_once('=') else { continue };
++        let (name, value) = (name.trim(), value.trim());
++        if !FLAGS.contains(&name) || !matches!(value, "0" | "1") {
++            eprintln!("local build: ignored unknown or invalid performance experiment {name}");
++            continue;
++        }
++        if std::env::var_os(name).is_none() {
++            // SAFETY: this is Windows, before the application initializes
++            // logging, the translator or any runtime worker pools.
++            unsafe { std::env::set_var(name, value) };
++            eprintln!("local build: performance experiment {name}={value}");
++        }
++    }
++}
++
+ fn main() -> Result<()> {
++    #[cfg(windows)]
++    local_performance_experiments();
+     #[cfg(windows)]
+     tune_allocator();
+     larp_core::logging::init();
+diff --git a/apps/larp/src/subrender.rs b/apps/larp/src/subrender.rs
+index b4e4d37..8c696c9 100644
+--- a/apps/larp/src/subrender.rs
++++ b/apps/larp/src/subrender.rs
+@@ -4241,7 +4241,11 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads:
+ 
+         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`
+         //    hook, known title TLS index, and byte-verified `safe_free_phase`.
+-        let splits_eligible = exec_ok && tls_ok && RUN_PHASES.load(Ordering::Acquire) != 0;
++        let run_phases_ready = RUN_PHASES.load(Ordering::Acquire) != 0;
++        let splits_eligible = exec_ok && tls_ok && run_phases_ready;
++        if (want_light_split || want_p11_split) && !splits_eligible {
++            tracing::info!(exec_ok, tls_ok, run_phases_ready, "subrender splits: prerequisites missing, splits disabled");
++        }
+         let free_ok = if splits_eligible && (want_light_split || want_p11_split) {
+             match verify_byte_checks(base, &FREE_PHASE_CHECKS) {
+                 Ok(()) => match larp_loader::detour(
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 76eb9f3..b530b03 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -87,7 +87,7 @@
+ use crate::host::HostList;
+ use std::borrow::Cow;
+ use std::cell::{Cell, RefCell};
+-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+ use std::sync::{Mutex, OnceLock};
+ use windows::Win32::Graphics::Direct3D12::{
+     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
+@@ -113,10 +113,54 @@ pub(crate) fn times() -> bool {
+     times_init(&ON)
+ }
+ 
++/// `LARP_CARD_TIMES` set as sums by what ran (`1`/`on`/`true`/`yes`),
++/// read once before the first report. Local `card-times.txt` beside the
++/// runtime overrides the launcher value, following the `ray-tracing.txt`
++/// pattern.
++fn local_card_times(setting: &str) -> Option<bool> {
++    match setting.trim().trim_start_matches('\u{feff}').trim().to_ascii_lowercase().as_str() {
++        "1" | "on" | "true" | "yes" => Some(true),
++        "0" | "off" | "false" | "no" => Some(false),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++mod card_times_tests {
++    use super::local_card_times;
++
++    #[test]
++    fn local_card_times_setting_is_explicit() {
++        assert_eq!(local_card_times("\u{feff}1\r\n"), Some(true));
++        assert_eq!(local_card_times("on"), Some(true));
++        assert_eq!(local_card_times("true"), Some(true));
++        assert_eq!(local_card_times("yes"), Some(true));
++        assert_eq!(local_card_times("0"), Some(false));
++        assert_eq!(local_card_times("off"), Some(false));
++        assert_eq!(local_card_times("false"), Some(false));
++        assert_eq!(local_card_times("no"), Some(false));
++        assert_eq!(local_card_times(""), None);
++        assert_eq!(local_card_times("maybe"), None);
++    }
++}
++
+ #[cold]
+ #[inline(never)]
+ fn times_init(on: &OnceLock<bool>) -> bool {
+-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
++    *on.get_or_init(|| {
++        let env_value = std::env::var("LARP_CARD_TIMES");
++        if let Ok(exe) = std::env::current_exe()
++            && let Ok(setting) = std::fs::read_to_string(exe.with_file_name("card-times.txt"))
++        {
++            if let Some(mode) = local_card_times(&setting) {
++                tracing::info!(mode, "local build: card-times.txt overrides LARP_CARD_TIMES");
++                return mode;
++            } else {
++                tracing::warn!("local build: expected 0 or 1 in card-times.txt, using environment value");
++            }
++        }
++        env_value.is_ok_and(|value| !value.is_empty() && value != "0")
++    })
+ }
+ 
+ /// Whether lists take timestamps at all in this run.
+@@ -461,16 +505,32 @@ pub(crate) const WAIT_FETCH: u8 = 4;
+ 
+ /// The waits (`WAIT_`) put on each host queue since a submission's first
+ /// lists were last sent to it.
+-static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
++static WAITS: [AtomicU16; 2] = [const { AtomicU16::new(0) }; 2];
+ 
+ /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
+ /// next submission sent to it stands behind it. With the sums on only.
+ pub(crate) fn behind(queue: usize, what: u8) {
+     if times() {
+-        WAITS[queue].fetch_or(what, Ordering::Relaxed);
++        WAITS[queue].fetch_or(u16::from(what), Ordering::Relaxed);
++    }
++}
++
++/// Tag the other-queue fence wait with its reason, in the same atomic as
++/// the existing wait flags so the reason travels with the next submission.
++pub(crate) fn behind_other(queue: usize, why: usize) {
++    if times() {
++        let reason = 1u16 << (why + 3);
++        WAITS[queue].fetch_or(u16::from(WAIT_OTHER) | reason, Ordering::Relaxed);
+     }
+ }
+ 
++fn other_reason_name(mask: u8) -> String {
++    ["title fence", "shared resource", "layer sends", "untracked resource", "setup list", "relay fetch"]
++        .into_iter().enumerate()
++        .filter_map(|(i, name)| (mask & (1 << i) != 0).then_some(name))
++        .collect::<Vec<_>>().join(" + ")
++}
++
+ /// What a submission stood behind, for the report: the waits `behind`
+ /// (`WAIT_` bits) put on its queue ahead of it.
+ fn behind_name(behind: u8) -> &'static str {
+@@ -492,16 +552,21 @@ pub(crate) struct Sending {
+     submission: u64,
+     clock: u64,
+     behind: u8,
++    other_reasons: u8,
+ }
+ 
+ impl Sending {
+     /// A submission about to go to host queue `queue`.
+     fn now(host: &crate::host::Host, queue: usize) -> Self {
+         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
++        let submission = SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1;
++        let clock = host.queue_clock(queue).map_or(0, |(now, _)| now);
++        let waits = WAITS[queue].swap(0, Ordering::Relaxed);
+         Sending {
+-            submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
+-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+-            behind: WAITS[queue].swap(0, Ordering::Relaxed),
++            submission,
++            clock,
++            behind: (waits & 7) as u8,
++            other_reasons: ((waits >> 3) & 0x3f) as u8,
+         }
+     }
+ }
+@@ -509,7 +574,7 @@ impl Sending {
+ thread_local! {
+     /// How the submission this thread prepares was sent, from its first
+     /// lists' send on.
+-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
++    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, other_reasons: 0 }) };
+ }
+ 
+ /// Before lists of the submission this thread prepares go to host queue
+@@ -726,12 +791,33 @@ struct Sum {
+ /// [`Sum`]s by mark name, per host queue.
+ static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+ 
++/// A profile of lists with compute marks, separating lists that also
++/// contain draw marks. No-draw marks are only candidates for inspection:
++/// a direct list may still contain graphics-only barriers or other work.
++#[derive(Default)]
++struct ComputeLists {
++    no_draw_lists: u64,
++    mixed_lists: u64,
++    no_draw_ticks: u64,
++    mixed_ticks: u64,
++    scope_ticks: std::collections::HashMap<&'static str, u64>,
++}
++
++static COMPUTE_LISTS: [Mutex<Option<ComputeLists>>; 2] = [const { Mutex::new(None) }; 2];
++
+ /// Adds a landed list's stretches to the sums of `queue`.
+ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+     let sums = sums.get_or_insert_with(Default::default);
++    let mut compute_ticks = 0u64;
++    let mut has_draw = false;
+     for (k, mark) in marks.iter().enumerate() {
+         let ticks = t[k + 1].saturating_sub(t[k]);
++        if mark.name.starts_with("compute ") {
++            compute_ticks = compute_ticks.saturating_add(ticks);
++        } else if mark.name.starts_with(DRAWS) {
++            has_draw = true;
++        }
+         let s = match sums.get_mut(mark.name.as_ref()) {
+             Some(s) => s,
+             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+@@ -740,6 +826,21 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+         s.ticks += ticks;
+         s.longest = s.longest.max(ticks);
+     }
++    if compute_ticks != 0 {
++        let mut stats = COMPUTE_LISTS[queue].lock().unwrap_or_else(|e| e.into_inner());
++        let stats = stats.get_or_insert_with(Default::default);
++        if has_draw {
++            stats.mixed_lists += 1;
++            stats.mixed_ticks += compute_ticks;
++        } else {
++            stats.no_draw_lists += 1;
++            stats.no_draw_ticks += compute_ticks;
++        }
++        for (k, mark) in marks.iter().enumerate().filter(|(_, mark)| mark.name.starts_with("compute ")) {
++            let scope = mark.scope.unwrap_or("unscoped");
++            *stats.scope_ticks.entry(scope).or_default() += t[k + 1].saturating_sub(t[k]);
++        }
++    }
+ }
+ 
+ /// The name of the time on a queue between its lists ([`between`]).
+@@ -782,6 +883,9 @@ struct Gaps {
+     /// waits put on the queue ahead of the submission (`WAIT_` bits).
+     sent: Sum,
+     sent_behind: [Sum; 8],
++    // Sent-gap time tagged with the complete mask of cross-queue wait
++    // reasons. A gap can include other waits and driver overhead too.
++    sent_other_reasons: std::collections::BTreeMap<u8, Sum>,
+     /// Of `sent_behind`, the stretches before a submission sent less than
+     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
+     /// the queue was told to wait for may still have been running.
+@@ -838,6 +942,9 @@ fn between(queue: usize, late: u64) -> Gaps {
+                 gaps.sent.add(s.start - cut);
+                 let behind = usize::from(s.sent.behind & 7);
+                 gaps.sent_behind[behind].add(s.start - cut);
++                if s.sent.other_reasons != 0 && s.start > cut {
++                    gaps.sent_other_reasons.entry(s.sent.other_reasons).or_default().add(s.start - cut);
++                }
+                 let lead = spans.reach.saturating_sub(s.sent.clock);
+                 gaps.sent_lead[behind].add(lead);
+                 if lead < late {
+@@ -877,11 +984,13 @@ pub(crate) fn report() {
+     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
+     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
+     let mut queues = [(0.0, 0); 2];
++    let mut categories = [[0.0; 4]; 2];
+     // The draws again by the program of their last stage: one pixel
+     // program is in many pipelines, each too light for the forty.
+     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
+     // Per queue, by the waits put on it: how its submissions stood.
+     let mut stood: Vec<String> = Vec::new();
++    let mut other_stood: Vec<String> = Vec::new();
+     for queue in 0..2 {
+         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+@@ -894,7 +1003,16 @@ pub(crate) fn report() {
+         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+         let tag = ["", " (compute queue)"][queue];
++        let mut compute_programs = Vec::new();
+         for (name, s) in &sums {
++            let kind = if name.starts_with(DRAWS) { 0 }
++                else if name.starts_with("compute ") { 1 }
++                else if name.starts_with("layer:") { 2 }
++                else { 3 };
++            categories[queue][kind] += ms(s.ticks) / frames;
++            if kind == 1 {
++                compute_programs.push((name.as_str(), ms(s.ticks) / frames));
++            }
+             #[cfg(feature = "replay")]
+             if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
+                 tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
+@@ -904,6 +1022,23 @@ pub(crate) fn report() {
+                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
+             }
+         }
++        compute_programs.sort_by(|a, b| b.1.total_cmp(&a.1));
++        if !compute_programs.is_empty() {
++            let top = compute_programs.iter().take(30)
++                .map(|(name, time)| format!("{name} {time:.3}"))
++                .collect::<Vec<_>>().join("; ");
++            tracing::info!("GPU compute programs (LARP_CARD_TIMES), {} queue, per frame over {frames:.0} frames: {top}", crate::queues::name(queue));
++        }
++        let lists = COMPUTE_LISTS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
++        if let Some(stats) = lists {
++            let mut scopes = stats.scope_ticks.into_iter().collect::<Vec<_>>();
++            scopes.sort_by_key(|(_, ticks)| std::cmp::Reverse(*ticks));
++            let top = scopes.iter().take(20).map(|(scope, ticks)| format!("{scope} {:.3}", ms(*ticks) / frames))
++                .collect::<Vec<_>>().join("; ");
++            tracing::info!("GPU compute list composition (LARP_CARD_TIMES), {} queue, per frame over {frames:.0} frames: no-draw-mark lists {:.2} ({:.3} ms compute), mixed draw/compute lists {:.2} ({:.3} ms compute); compute by recorded scope: {top}",
++                crate::queues::name(queue), stats.no_draw_lists as f64 / frames, ms(stats.no_draw_ticks) / frames,
++                stats.mixed_lists as f64 / frames, ms(stats.mixed_ticks) / frames);
++        }
+         all.extend(
+             sums.into_iter()
+                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
+@@ -936,6 +1071,10 @@ pub(crate) fn report() {
+             }
+             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
+         }
++        for (mask, s) in gaps.sent_other_reasons {
++            other_stood.push(format!("{}: {} {:.3} ms in {:.1} stretches", crate::queues::name(queue),
++                other_reason_name(mask), ms(s.ticks) / frames, s.stretches as f64 / frames));
++        }
+         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
+         // What the read-backs of all the lists took, by those measured.
+         let mut read = std::mem::take(&mut *READ_BACKS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+@@ -969,6 +1108,14 @@ pub(crate) fn report() {
+         last_stage.len(),
+         draws.join("; ")
+     );
++    tracing::info!(
++        "GPU work by category (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics draws {:.3} ms, compute {:.3} ms, layer {:.3} ms, other {:.3} ms; compute queue draws {:.3} ms, compute {:.3} ms, layer {:.3} ms, other {:.3} ms",
++        categories[0][0], categories[0][1], categories[0][2], categories[0][3],
++        categories[1][0], categories[1][1], categories[1][2], categories[1][3]
++    );
++    if !other_stood.is_empty() {
++        tracing::info!("GPU submission gaps by cross-queue dependency reason (LARP_CARD_TIMES), per frame over {frames:.0} frames: {}", other_stood.join("; "));
++    }
+     crate::framewaits::report(frames);
+     crate::tablefill::report(frames);
+     crate::descriptor::stage::ways::report(frames);
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0d829d0..e621cc0 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3057,10 +3057,13 @@ impl TransientTableCache {
+     #[inline]
+     fn hash(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
+         let mut h = layout ^ u64::from(count);
+-        for (&entry, record) in entries.iter().zip(records) {
+-            for word in [u64::from(entry & TABLE_SHAPE), record[0], record[1], record[2], record[3]] {
+-                h = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+-            }
++        for (&entry, &[a, b, c, d]) in entries.iter().zip(records) {
++            // As in BundleRecordCache, combine the four record words in
++            // parallel before advancing the hash. Lookup still compares
++            // every record word and the complete shape on a hash match.
++            let mixed = u64::from(entry & TABLE_SHAPE) ^ a.rotate_left(7)
++                ^ b.rotate_left(19) ^ c.rotate_left(37) ^ d.rotate_left(53);
++            h = (h ^ mixed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+         }
+         h ^ (h >> 32)
+     }
+@@ -10753,6 +10756,7 @@ impl State {
+                 self.transient_tables.sync(self.part, scope);
+                 let hash = TransientTableCache::hash(layout, count, &built.entries, &snapshot.entries);
+                 if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
++                    tablefill::add(N::TransientCacheHit, 1);
+                     hit = true;
+                     if matches!(mode, TransientMode::Reuse) {
+                         built.copy_standing(saved);
+@@ -10763,6 +10767,7 @@ impl State {
+                         });
+                     }
+                 } else {
++                    tablefill::add(N::TransientCacheMiss, 1);
+                     insert = Some((hash, (base, slots)));
+                 }
+             }
+diff --git a/crates/larp-gpu/src/framewaits.rs b/crates/larp-gpu/src/framewaits.rs
+index 66b4bdc..35d7c7d 100644
+--- a/crates/larp-gpu/src/framewaits.rs
++++ b/crates/larp-gpu/src/framewaits.rs
+@@ -94,11 +94,17 @@ fn now() -> u64 {
+ 
+ /// `what` happens now.
+ pub(crate) fn happened(what: Then) {
+-    if !crate::cardzones::times() {
++    happened_many(what, 1);
++}
++
++/// A completed recording chunk reports its draws together. They share the
++/// chunk's reporting instant; sample the clock and update the bucket once.
++pub(crate) fn happened_many(what: Then, count: u64) {
++    if count == 0 || !crate::cardzones::times() {
+         return;
+     }
+     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
+-    AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(1, Relaxed);
++    AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(count, Relaxed);
+ }
+ 
+ /// Per [`Call`] since the last report: calls, their microseconds, the
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index d61ae0e..5b104f4 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -12211,7 +12211,7 @@ impl Host {
+         }
+         waited[queue] = value;
+         crate::queues::waited(queue, why);
+-        crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
++        crate::cardzones::behind_other(queue, why);
+         // For the card's clock: the queue stands at this wait once what
+         // was sent to it so far has run, until the other reaches `value`.
+         if let Some(clock) = self.card_clock() {
+@@ -12493,10 +12493,17 @@ impl Host {
+         else {
+             return;
+         };
+-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
+-        if let Some((latest, found)) = untold {
+-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
+-            crate::queues::untold_textures(GRAPHICS, found, waited);
++        // Both dependencies are on the same compute fence and no graphics
++        // work is submitted between them. Waiting for the larger value is
++        // sufficient for both, as in compute_lists. Preserve the reason of
++        // the dependency that actually determines that value.
++        let (value, why) = match untold {
++            Some((latest, _)) if latest > shared => (latest, crate::queues::WHY_UNTOLD),
++            _ => (shared, crate::queues::WHY_SHARED),
++        };
++        let waited = self.order(GRAPHICS, value, why);
++        if let Some((_, found)) = untold {
++            crate::queues::untold_textures(GRAPHICS, found, waited && why == crate::queues::WHY_UNTOLD);
+         }
+     }
+ 
+@@ -12883,7 +12890,7 @@ impl Host {
+             self.settle(&mut submitted, WHY_SYNC);
+             if let Some(keys) = crate::poolheap::reset_views() {
+                 let slots = crate::descriptor::unmake_reset_views(&keys);
+-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
++                tracing::info!(keys = keys.len(), slots, "alias pool: cleared stale object views after a frame reset");
+             }
+         }
+         let behind = late && flying();
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 5a8b941..f713b67 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -343,8 +343,17 @@ impl Detached {
+ pub(crate) fn mark_sent(lists: &[Detached], order: &[usize]) {
+     // Also required in release builds: once submitted, even a closed
+     // repeat placeholder may only return via flight retirement.
+-    for &i in order {
+-        lists[i].host.sent.store(true, std::sync::atomic::Ordering::Relaxed);
++    use std::sync::atomic::Ordering::Relaxed;
++    if crate::queue::submission_audit_enabled() {
++        let mut already_sent = 0;
++        for &i in order {
++            already_sent += u64::from(lists[i].host.sent.swap(true, Relaxed));
++        }
++        crate::queue::audit_host_parts(order.len() as u64, already_sent);
++    } else {
++        for &i in order {
++            lists[i].host.sent.store(true, Relaxed);
++        }
+     }
+ }
+ 
+@@ -906,6 +915,9 @@ fn take_recording(this: This) -> Option<TakenRecording> {
+     let mut list = locked_recording(this);
+     let again = list.taken;
+     let (host, earlier) = list.take_hosts(HostLease::repeat)?;
++    if crate::queue::submission_audit_enabled() {
++        crate::queue::audit_detached_recording(again, again && list.worked);
++    }
+     let first = earlier.first().map_or(&host, |part| &part.host);
+     if !again {
+         list.worked = !first.untouched();
+@@ -2756,11 +2768,7 @@ fn count_draws(n: u64) {
+         return;
+     }
+     my_list_counter_shard().draws.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+-    if crate::cardzones::times() {
+-        for _ in 0..n {
+-            crate::framewaits::happened(crate::framewaits::Then::Draw);
+-        }
+-    }
++    crate::framewaits::happened_many(crate::framewaits::Then::Draw, n);
+ }
+ 
+ #[inline]
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index ce636b6..856c639 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -1220,16 +1220,49 @@ fn wake_workers(wake_count: usize) {
+     }
+ }
+ 
++/// `LARP_THIN_TRACE_MS` threshold in milliseconds for per-submission wall
++/// time diagnostics (`closed_us`, `inline_us`, `sleep_us`, `waits`,
++/// `incomplete`, `other_us`). Local `thin-trace-ms.txt` beside the runtime
++/// overrides the launcher value, following the `ray-tracing.txt` pattern.
++fn local_thin_trace_ms(setting: &str) -> Option<u64> {
++    setting
++        .trim()
++        .trim_start_matches('\u{feff}')
++        .trim()
++        .parse::<u64>()
++        .ok()
++}
++
++#[cfg(test)]
++mod thin_trace_tests {
++    use super::local_thin_trace_ms;
++
++    #[test]
++    fn local_thin_trace_ms_setting_is_explicit() {
++        assert_eq!(local_thin_trace_ms("\u{feff}5\r\n"), Some(5));
++        assert_eq!(local_thin_trace_ms("10"), Some(10));
++        assert_eq!(local_thin_trace_ms("  20  "), Some(20));
++        assert_eq!(local_thin_trace_ms(""), None);
++        assert_eq!(local_thin_trace_ms("abc"), None);
++    }
++}
++
+ /// Optional per-submission wall times. Worker activity can overlap every
+ /// interval. This cannot by itself attribute time to the GPU or driver.
+ fn trace_us() -> u64 {
+     static US: OnceLock<u64> = OnceLock::new();
+     *US.get_or_init(|| {
+-        std::env::var("LARP_THIN_TRACE_MS")
++        let env_value = std::env::var("LARP_THIN_TRACE_MS");
++        let file_value = std::env::current_exe()
+             .ok()
+-            .and_then(|raw| raw.trim().parse::<u64>().ok())
+-            .unwrap_or(0)
+-            .saturating_mul(1_000)
++            .and_then(|exe| std::fs::read_to_string(exe.with_file_name("thin-trace-ms.txt")).ok())
++            .and_then(|s| local_thin_trace_ms(&s));
++        if let Some(ms) = file_value {
++            tracing::info!(ms, "local build: thin-trace-ms.txt overrides LARP_THIN_TRACE_MS");
++            return ms.saturating_mul(1_000);
++        }
++        let ms = env_value.ok().and_then(|raw| raw.trim().parse::<u64>().ok());
++        ms.unwrap_or(0).saturating_mul(1_000)
+     })
+ }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index aa51488..c2892ed 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -57,7 +57,9 @@ const TIER_PREDICTED: u8 = 4;
+ /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum PreloadNoDepthMode {
+-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
++    /// Draw history plus only the bounded cut and sibling predictions.
++    Balanced,
++    /// Native Windows auto policy: preload previously drawn/bake/cull pipelines
+     /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
+     /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
+     /// RAM/commit headroom drops below the safety floor.
+@@ -87,6 +89,7 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
+         return default;
+     }
+     match s.as_str() {
++        "balanced" => PreloadNoDepthMode::Balanced,
+         "auto" | "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
+             PreloadNoDepthMode::Auto
+         }
+@@ -97,18 +100,26 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
+         _ => {
+             tracing::warn!(
+                 value = raw,
+-                "LARP_PRELOAD_NO_DEPTH: unrecognized value (expected auto, shadows, all, force, drawn, or off); using default"
++                "LARP_PRELOAD_NO_DEPTH: unrecognized value (expected balanced, auto, shadows, all, force, drawn, or off); using default"
+             );
+             default
+         }
+     }
+ }
+ 
++// "drawn" restores Build 2. "auto" restores the stock Windows policy.
++fn memory_preload_mode(value: Option<&str>, wine: bool) -> PreloadNoDepthMode {
++    match value.map(str::trim) {
++        None | Some("") => PreloadNoDepthMode::Balanced,
++        explicit => parse_preload_no_depth_mode(explicit, wine),
++    }
++}
++
+ fn preload_no_depth_mode() -> PreloadNoDepthMode {
+     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
+     *MODE.get_or_init(|| {
+         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
+-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
++        let mode = memory_preload_mode(env.as_deref(), crate::host::on_wine());
+         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
+         mode
+     })
+@@ -125,8 +136,9 @@ const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
+ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
+     match (mode, tier) {
+         (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
+-        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+-        (PreloadNoDepthMode::Drawn, _) => None,
++        (PreloadNoDepthMode::Drawn | PreloadNoDepthMode::Balanced, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
++        (PreloadNoDepthMode::Balanced, TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
++        (PreloadNoDepthMode::Drawn | PreloadNoDepthMode::Balanced, _) => None,
+         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+         (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+         (PreloadNoDepthMode::Auto, _) => None,
+@@ -1743,25 +1755,27 @@ fn cut_limit<'a>(
+     }
+ }
+ 
+-// Keep the two experiments independent and opt-in. The old drawn-only,
+-// off and explicit broad modes retain their existing semantics.
++// Balanced enables both predictors, but never the whole shadow tier.
++// Each predictor still accepts an explicit zero to disable it independently.
+ #[derive(Clone, Copy, Default)]
+ struct Predictions {
+     cuts: bool,
+     siblings: bool,
+ }
+ 
++fn prediction_plan(mode: PreloadNoDepthMode, cuts: Option<bool>, siblings: Option<bool>) -> Predictions {
++    if !matches!(mode, PreloadNoDepthMode::Auto | PreloadNoDepthMode::Balanced) {
++        return Predictions::default();
++    }
++    let default = mode == PreloadNoDepthMode::Balanced;
++    Predictions { cuts: cuts.unwrap_or(default), siblings: siblings.unwrap_or(default) }
++}
++
+ fn predictions() -> Predictions {
+     static PLAN: OnceLock<Predictions> = OnceLock::new();
+     *PLAN.get_or_init(|| {
+-        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+-        let cuts = enabled("LARP_CUT_PSO_PRELOAD");
+-        let siblings = enabled("LARP_WARM_SIBLINGS");
+-        if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
+-            Predictions { cuts, siblings }
+-        } else {
+-            Predictions::default()
+-        }
++        let enabled = |name| std::env::var_os(name).map(|v| v == "1");
++        prediction_plan(preload_no_depth_mode(), enabled("LARP_CUT_PSO_PRELOAD"), enabled("LARP_WARM_SIBLINGS"))
+     })
+ }
+ 
+@@ -1777,12 +1791,12 @@ fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figu
+         && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
+ }
+ 
+-fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
++fn mark_prediction(p: &Pending, include_shadow_cuts: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
+     if p.computes() || p.base.is_some() {
+         return;
+     }
+     let tier = p.preload_tier();
+-    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!lazy && tier == TIER_NO_DEPTH_SHADOW) {
++    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!include_shadow_cuts && tier == TIER_NO_DEPTH_SHADOW) {
+         return;
+     }
+     let limit = if cuts {
+@@ -1841,7 +1855,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     if !p.computes() && prior_draws().contains(p.key()) {
+         p.mark_preload_drawn();
+     } else if plan.cuts {
+-        mark_prediction(&p, lazy, true, false, &CUTS);
++        let selective = lazy || preload_no_depth_mode() == PreloadNoDepthMode::Balanced;
++        mark_prediction(&p, selective, true, false, &CUTS);
+     }
+     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+         queue(&p);
+@@ -1933,6 +1948,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
+         }
+         let predict = (plan.cuts || plan.siblings)
+             && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
++        let selective = lazy || preload_no_depth_mode() == PreloadNoDepthMode::Balanced;
++        tracing::info!(cuts = plan.cuts, siblings = plan.siblings, predict, "pipelines: prediction replay admission");
+         if lazy && !replay_drawn && !predict {
+             tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
+             return;
+@@ -2001,7 +2018,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
+                 drawn_marked += 1;
+             } else if predict {
+                 let sibling = siblings.contains(p.key());
+-                mark_prediction(&p, lazy, plan.cuts, sibling, &CUTS);
++                mark_prediction(&p, selective, plan.cuts, sibling, &CUTS);
+                 if sibling && p.preload_tier() == TIER_PREDICTED {
+                     related_preloads += 1;
+                 }
+@@ -5134,6 +5151,29 @@ mod tests {
+         }));
+     }
+ 
++    #[test]
++    fn balanced_profile_keeps_history_and_only_bounded_predictions() {
++        for value in [None, Some("  ")] {
++            let mode = memory_preload_mode(value, false);
++            assert_eq!(preload_floor_for(mode, TIER_DRAWN), Some(PRELOAD_DRAWN_FLOOR_BYTES));
++            assert_eq!(preload_floor_for(mode, TIER_NO_DEPTH_SHADOW), None);
++            assert_eq!(preload_floor_for(mode, TIER_NO_DEPTH_OTHER), None);
++            assert_eq!(preload_floor_for(mode, TIER_PREDICTED), Some(PRELOAD_UNSEEN_FLOOR_BYTES));
++            let plan = prediction_plan(mode, None, None);
++            assert!(plan.cuts && plan.siblings);
++        }
++        let mode = memory_preload_mode(Some("drawn"), false);
++        assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
++        assert_eq!(preload_floor_for(mode, TIER_DRAWN), Some(PRELOAD_DRAWN_FLOOR_BYTES));
++        assert!(!prediction_plan(mode, Some(true), Some(true)).cuts);
++        let plan = prediction_plan(PreloadNoDepthMode::Balanced, Some(false), None);
++        assert!(!plan.cuts && plan.siblings);
++        let stock = prediction_plan(PreloadNoDepthMode::Auto, None, None);
++        assert!(!stock.cuts && !stock.siblings);
++        assert_eq!(memory_preload_mode(Some("auto"), false), PreloadNoDepthMode::Auto);
++        assert_eq!(memory_preload_mode(Some("off"), false), PreloadNoDepthMode::Off);
++    }
++
+     #[test]
+     fn preload_no_depth_mode_parsing_and_ram_floors() {
+         assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 6b372be..053bb8d 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -796,6 +796,57 @@ fn execute_borrowed(host: &crate::host::Host, lists: &[This]) {
+     host.execute(&runs);
+ }
+ 
++/// Opt-in recording/submission counters. Repeating a closed list can be
++/// legitimate, so the audit observes every occurrence without changing it.
++#[inline]
++pub(crate) fn submission_audit_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_SUBMISSION_AUDIT").is_ok_and(|v| v == "1"))
++}
++
++static AUDIT_CALLS: AtomicU64 = AtomicU64::new(0);
++static AUDIT_TITLE_LISTS: AtomicU64 = AtomicU64::new(0);
++static AUDIT_TITLE_DUPLICATES: AtomicU64 = AtomicU64::new(0);
++static AUDIT_TRANSLATED_LISTS: AtomicU64 = AtomicU64::new(0);
++static AUDIT_TRANSLATED_DUPLICATES: AtomicU64 = AtomicU64::new(0);
++static AUDIT_DETACHED: AtomicU64 = AtomicU64::new(0);
++static AUDIT_REPEAT_RECORDINGS: AtomicU64 = AtomicU64::new(0);
++static AUDIT_REPEAT_WORK: AtomicU64 = AtomicU64::new(0);
++static AUDIT_HOST_PARTS: AtomicU64 = AtomicU64::new(0);
++static AUDIT_REPEAT_PARTS: AtomicU64 = AtomicU64::new(0);
++
++fn duplicate_slots(lists: &[This]) -> u64 {
++    lists.iter().enumerate().filter(|&(i, list)| !list.is_null() && lists[..i].contains(list)).count() as u64
++}
++
++pub(crate) fn audit_host_parts(parts: u64, repeated: u64) {
++    AUDIT_HOST_PARTS.fetch_add(parts, Ordering::Relaxed);
++    AUDIT_REPEAT_PARTS.fetch_add(repeated, Ordering::Relaxed);
++}
++
++pub(crate) fn audit_detached_recording(repeated: bool, had_work: bool) {
++    AUDIT_DETACHED.fetch_add(1, Ordering::Relaxed);
++    AUDIT_REPEAT_RECORDINGS.fetch_add(u64::from(repeated), Ordering::Relaxed);
++    AUDIT_REPEAT_WORK.fetch_add(u64::from(had_work), Ordering::Relaxed);
++}
++
++fn audit_submission_line(frame: u64, draws: u64, drawn: u64, dispatches: u64, dispatched: u64) {
++    let take = |value: &AtomicU64| value.swap(0, Ordering::Relaxed);
++    tracing::info!(
++        frame, draws, drawn, dispatches, dispatched,
++        calls = take(&AUDIT_CALLS), title_lists = take(&AUDIT_TITLE_LISTS),
++        title_duplicate_slots = take(&AUDIT_TITLE_DUPLICATES),
++        translated_lists = take(&AUDIT_TRANSLATED_LISTS),
++        translated_duplicate_slots = take(&AUDIT_TRANSLATED_DUPLICATES),
++        detached_recordings = take(&AUDIT_DETACHED),
++        repeated_recordings = take(&AUDIT_REPEAT_RECORDINGS),
++        repeated_recordings_with_work = take(&AUDIT_REPEAT_WORK),
++        host_parts = take(&AUDIT_HOST_PARTS),
++        previously_sent_host_parts = take(&AUDIT_REPEAT_PARTS),
++        "submission audit: 120 presents, recorded and host draw/dispatch counts and list repetition"
++    );
++}
++
+ /// Runs the lists' host lists and waits for them (decision 0007). A queue
+ /// that waits for a fence keeps them until the fence is reached.
+ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+@@ -806,6 +857,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+     if let Some(host) = crate::host::host() {
+         // SAFETY: the title passes `count` lists.
+         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
++        let audit = submission_audit_enabled();
++        if audit {
++            AUDIT_CALLS.fetch_add(1, Ordering::Relaxed);
++            AUDIT_TITLE_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
++            AUDIT_TITLE_DUPLICATES.fetch_add(duplicate_slots(lists), Ordering::Relaxed);
++        }
+         // Lists whose calls are written down: the lists of ours made from them.
+         let made;
+         let lists = if crate::list::thin_on() {
+@@ -814,6 +871,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+         } else {
+             lists
+         };
++        if audit {
++            AUDIT_TRANSLATED_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
++            AUDIT_TRANSLATED_DUPLICATES.fetch_add(duplicate_slots(lists), Ordering::Relaxed);
++        }
+         larp_tracy::title_thread_name("title: submits");
+         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+         #[cfg(feature = "diagnostics")]
+@@ -1147,7 +1208,9 @@ extern "system" fn present(
+     release_held(true, Releaser::Present);
+     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+     let total_draws = crate::draw::drawn();
+-    if frame.is_power_of_two() {
++    let audit = submission_audit_enabled();
++    let report_counts = if audit { frame % 120 == 0 } else { frame.is_power_of_two() };
++    if report_counts {
+         let (draws, dispatches) = crate::list::take_counts();
+         let (drawn, dispatched) = {
+             static DRAWN: AtomicU64 = AtomicU64::new(0);
+@@ -1158,19 +1221,19 @@ extern "system" fn present(
+                 since(&DISPATCHED, crate::draw::dispatched()),
+             )
+         };
+-        tracing::debug!(
+-            frame,
+-            draws,
+-            drawn,
+-            dispatches,
+-            dispatched,
+-            "present: draws and dispatches since the last line, and those run on the host"
+-        );
+-        if frame >= 256 {
+-            let (hits, misses) = crate::shader_cache::counts();
+-            tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
++        if audit {
++            audit_submission_line(frame, draws, drawn, dispatches, dispatched);
++        } else {
++            tracing::debug!(
++                frame, draws, drawn, dispatches, dispatched,
++                "present: draws and dispatches since the last line, and those run on the host"
++            );
+         }
+     }
++    if frame.is_power_of_two() && frame >= 256 {
++        let (hits, misses) = crate::shader_cache::counts();
++        tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
++    }
+     let world = crate::draw::presented(total_draws);
+     crate::capture::frame_drew(frame, world);
+     #[cfg(feature = "diagnostics")]
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 0ac2369..79eebc2 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -199,11 +199,39 @@ unsafe impl Sync for Ready {}
+ 
+ static READY: OnceLock<Option<Ready>> = OnceLock::new();
+ 
++// Local build only. The stock launcher always supplies "hardware".
++// Read once, before the first RT allocation. Never switch live resources.
++fn local_rt_mode(setting: &str) -> Option<&'static str> {
++    match setting.trim().trim_start_matches('\u{feff}').trim().to_ascii_lowercase().as_str() {
++        "off" => Some("off"),
++        "hardware" => Some("hardware"),
++        _ => None,
++    }
++}
++
++#[test]
++fn local_rt_setting_is_explicit() {
++    assert_eq!(local_rt_mode("\u{feff} OFF\r\n"), Some("off"));
++    assert_eq!(local_rt_mode("hardware"), Some("hardware"));
++    assert_eq!(local_rt_mode(""), None);
++    assert_eq!(local_rt_mode("of"), None);
++}
++
+ /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
+ fn off() -> bool {
+     static OFF: OnceLock<bool> = OnceLock::new();
+     *OFF.get_or_init(|| {
+-        let value = std::env::var("LARP_RT").unwrap_or_default();
++        let mut value = std::env::var("LARP_RT").unwrap_or_default();
++        if let Ok(exe) = std::env::current_exe()
++            && let Ok(setting) = std::fs::read_to_string(exe.with_file_name("ray-tracing.txt"))
++        {
++            if let Some(mode) = local_rt_mode(&setting) {
++                tracing::info!(mode, "local build: ray-tracing.txt overrides launcher RT selection");
++                value = mode.to_owned();
++            } else {
++                tracing::warn!("local build: expected off or hardware in ray-tracing.txt, using launcher value");
++            }
++        }
+         match value.trim().to_ascii_lowercase().as_str() {
+             "off" => {
+                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+diff --git a/crates/larp-gpu/src/submitahead.rs b/crates/larp-gpu/src/submitahead.rs
+index 893d50f..6db563d 100644
+--- a/crates/larp-gpu/src/submitahead.rs
++++ b/crates/larp-gpu/src/submitahead.rs
+@@ -47,7 +47,9 @@ use std::sync::{Condvar, Mutex, OnceLock};
+ use std::time::Instant;
+ 
+ /// Maximum queued calls before the title thread waits for room (counted).
+-const MOST_QUEUED: usize = 64;
++// Limit detached recordings and their retained upload/descriptor storage to a
++// smaller backlog while still allowing submission preparation to overlap.
++const MOST_QUEUED: usize = 16;
+ 
+ /// Whether an opt-in switch value enables the feature (`1`, `on`, `true`).
+ fn opted_value(v: &str) -> bool {
+@@ -68,7 +70,7 @@ pub(crate) fn on() -> bool {
+         }
+         tracing::info!(
+             "submit ahead (LARP_SUBMIT_AHEAD=1): title queue calls run in order on larp-submit-ahead; \
+-             ExecuteCommandLists returns once host lists are detached"
++             ExecuteCommandLists returns once host lists are detached; backlog limit {MOST_QUEUED}"
+         );
+         true
+     })
+diff --git a/crates/larp-gpu/src/tablefill.rs b/crates/larp-gpu/src/tablefill.rs
+index 5ddbfd9..b3829d2 100644
+--- a/crates/larp-gpu/src/tablefill.rs
++++ b/crates/larp-gpu/src/tablefill.rs
+@@ -27,6 +27,8 @@
+ //! described: there is no derivation from title memory to fall back on.
+ 
+ use std::cell::Cell;
++#[cfg(not(feature = "replay"))]
++use std::cell::RefCell;
+ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+ use std::sync::{Mutex, OnceLock};
+ 
+@@ -147,19 +149,84 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+     };
+     #[cfg(feature = "replay")]
+     let start = out.len();
++    #[cfg(feature = "replay")]
+     let slots = decode(header, words, out);
++    #[cfg(not(feature = "replay"))]
++    let slots = cached_decode(layout, header, words, out);
+     #[cfg(feature = "replay")]
+     replay::record(header, persistent, words, slots, &out[start..]);
+     Some(slots)
+ }
+ 
+-#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
+ struct Layout {
+     count: u16,
+     // Layout bytes +10,+11,+12,+13,+15. Transient fills skip +10 and +12.
+     sizes: [u8; 5],
+ }
+ 
++// The title repeatedly allocates tables from a much smaller set of layouts.
++// Cache only their decoded shape, never descriptor records or host slots.
++// Validate both the header and the original words, so even a reused layout
++// address or a change to the title's memory cannot return stale entries.
++#[cfg(not(feature = "replay"))]
++const LAYOUT_CACHE_SLOTS: usize = 64;
++#[cfg(not(feature = "replay"))]
++const LAYOUT_CACHE_ENTRIES: usize = 32;
++
++#[cfg(not(feature = "replay"))]
++struct DecodedLayout {
++    address: u64,
++    header: Layout,
++    source: [[u8; 4]; LAYOUT_CACHE_ENTRIES],
++    decoded: [u32; LAYOUT_CACHE_ENTRIES],
++    decoded_len: usize,
++}
++
++#[cfg(not(feature = "replay"))]
++impl DecodedLayout {
++    const EMPTY: Self = Self {
++        address: 0,
++        header: Layout { count: 0, sizes: [0; 5] },
++        source: [[0; 4]; LAYOUT_CACHE_ENTRIES],
++        decoded: [0; LAYOUT_CACHE_ENTRIES],
++        decoded_len: 0,
++    };
++}
++
++#[cfg(not(feature = "replay"))]
++thread_local! {
++    static DECODED_LAYOUTS: RefCell<[DecodedLayout; LAYOUT_CACHE_SLOTS]> =
++        const { RefCell::new([const { DecodedLayout::EMPTY }; LAYOUT_CACHE_SLOTS]) };
++}
++
++#[cfg(not(feature = "replay"))]
++fn cached_decode(address: u64, header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
++    if words.is_empty() || words.len() > LAYOUT_CACHE_ENTRIES {
++        return decode(header, words, out);
++    }
++    let index = ((address >> 3) ^ (address >> 13)) as usize & (LAYOUT_CACHE_SLOTS - 1);
++    DECODED_LAYOUTS.with(|cache| {
++        let mut cache = cache.borrow_mut();
++        let slot = &mut cache[index];
++        if slot.address == address && slot.header == header && slot.source[..words.len()] == *words {
++            out.extend_from_slice(&slot.decoded[..slot.decoded_len]);
++            add(N::LayoutCacheHit, 1);
++            return u32::from(header.count);
++        }
++        add(N::LayoutCacheMiss, 1);
++        let start = out.len();
++        let count = decode(header, words, out);
++        let decoded = &out[start..];
++        slot.address = address;
++        slot.header = header;
++        slot.source[..words.len()].copy_from_slice(words);
++        slot.decoded[..decoded.len()].copy_from_slice(decoded);
++        slot.decoded_len = decoded.len();
++        count
++    })
++}
++
+ impl Layout {
+     #[inline]
+     fn runs(self) -> [usize; 3] {
+@@ -473,6 +540,11 @@ pub(crate) enum N {
+     RootViewsSame,
+     RootConstants,
+     RootConstantsSame,
++    /// Repeated layout shapes and exact reusable transient table records.
++    LayoutCacheHit,
++    LayoutCacheMiss,
++    TransientCacheHit,
++    TransientCacheMiss,
+     /// Draws and dispatches dropped for a table nothing described.
+     Dropped,
+     /// Fills whose layout has +10 or +12 set.
+@@ -560,7 +632,8 @@ fn text(v: &[f64; COUNTS]) -> String {
+          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
+          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
+          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
+-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
++         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
++         local descriptor cache: layout hits {:.0}, layout misses {:.0}, transient hits {:.0}, transient eligible misses {:.0}{}",
+         at(N::Fills),
+         at(N::BuiltTransient),
+         at(N::BuiltPersistent),
+@@ -587,6 +660,10 @@ fn text(v: &[f64; COUNTS]) -> String {
+         at(N::RootViewsSame),
+         at(N::RootConstants),
+         at(N::RootConstantsSame),
++        at(N::LayoutCacheHit),
++        at(N::LayoutCacheMiss),
++        at(N::TransientCacheHit),
++        at(N::TransientCacheMiss),
+         carry_check_text(v),
+     )
+ }
+diff --git a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+index 7ff84a3..7afc0a4 100644
+--- a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
++++ b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+@@ -143,6 +143,12 @@ fn budget_mb(ram: Option<u64>) -> usize {
+     }
+ }
+ 
++// Bound disposable decoded data, not in-flight I/O or the on-disk store.
++// Keep 12 MiB per shard (three maximum-sized records) on the 32 GiB machine.
++fn memory_budget_mb(ram: Option<u64>, override_mb: Option<usize>) -> usize {
++    override_mb.unwrap_or_else(|| budget_mb(ram).min(192)).min(2048)
++}
++
+ fn budget() -> usize {
+     #[cfg(test)]
+     if let Some(limit) = tests::LIMIT.get() {
+@@ -150,11 +156,10 @@ fn budget() -> usize {
+     }
+     static BYTES: OnceLock<usize> = OnceLock::new();
+     *BYTES.get_or_init(|| {
+-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
++        let override_mb = std::env::var("LARP_INFLATE_CACHE_MB")
+             .ok()
+-            .and_then(|s| s.parse::<usize>().ok())
+-            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
+-            .min(2048);
++            .and_then(|s| s.parse::<usize>().ok());
++        let mb = memory_budget_mb(super::total_ram_gib(), override_mb);
+         tracing::info!(mb, "dstorage: decoded zlib working set");
+         mb * MIB / SHARDS
+     })
+@@ -863,6 +868,17 @@ pub(super) mod tests {
+         assert_eq!(hold.as_slice(), &[0; 8]);
+         assert_eq!(cache.used, 16);
+     }
++    #[test]
++    fn memory_profile_bounds_decoded_cache_and_respects_overrides() {
++        assert_eq!(memory_budget_mb(None, None), 0);
++        assert_eq!(memory_budget_mb(Some(8), None), 0);
++        assert_eq!(memory_budget_mb(Some(32), None), 192);
++        assert_eq!(memory_budget_mb(Some(32), None) * MIB / SHARDS, 3 * MAX_RECORD_BYTES);
++        assert_eq!(memory_budget_mb(Some(32), Some(0)), 0);
++        assert_eq!(memory_budget_mb(Some(32), Some(512)), 512);
++        assert_eq!(memory_budget_mb(Some(32), Some(4096)), 2048);
++    }
++
+     #[test]
+     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
+         let mut cache = Shard::default();
+diff --git a/crates/larp-shader/src/emit/bitcode/opt/guarded.rs b/crates/larp-shader/src/emit/bitcode/opt/guarded.rs
+index 1f7a15f..0e0592e 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt/guarded.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt/guarded.rs
+@@ -36,6 +36,42 @@ const MAX_SCAN_BACK: usize = 192;
+ const MAX_GATES_PER_SHADER: usize = 16;
+ const MAX_BLOCKS_FOR_GATING: usize = 2048;
+ 
++#[derive(Clone, Copy)]
++struct GateLimits {
++    uniform_cost: u32,
++    uniform_insts: usize,
++    wave_cost: u32,
++    wave_insts: usize,
++    wave_mem_ops: u32,
++    group_selects: usize,
++    scan_back: usize,
++    gates: usize,
++    blocks: usize,
++}
++
++fn gate_limits() -> GateLimits {
++    static AGGRESSIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let aggressive = *AGGRESSIVE.get_or_init(|| std::env::var("LARP_AGGRESSIVE_MATERIAL_GATES")
++        .is_ok_and(|v| v.trim() == "1"));
++    if aggressive {
++        // Try more private dependency cones, including longer lighting
++        // regions and smaller material arms. All legality checks below
++        // still apply; only the cost model and search budget change.
++        GateLimits {
++            uniform_cost: 12, uniform_insts: 8,
++            wave_cost: 18, wave_insts: 12, wave_mem_ops: 2,
++            group_selects: 24, scan_back: 512, gates: 64, blocks: 4096,
++        }
++    } else {
++        GateLimits {
++            uniform_cost: UNIFORM_MIN_COST, uniform_insts: UNIFORM_MIN_PURE_INSTS,
++            wave_cost: WAVE_SKIP_MIN_COST, wave_insts: WAVE_SKIP_MIN_PURE_INSTS, wave_mem_ops: 3,
++            group_selects: MAX_GROUP_SELECTS, scan_back: MAX_SCAN_BACK,
++            gates: MAX_GATES_PER_SHADER, blocks: MAX_BLOCKS_FOR_GATING,
++        }
++    }
++}
++
+ struct Gate {
+     condition: V,
+     take_true: bool,
+@@ -95,7 +131,7 @@ impl Module {
+     pub(crate) fn guard_material_work(&mut self) {
+         if !lighting_gates_enabled()
+             || self.blocks.is_empty()
+-            || self.blocks.len() > MAX_BLOCKS_FOR_GATING
++            || self.blocks.len() > gate_limits().blocks
+         {
+             return;
+         }
+@@ -120,10 +156,11 @@ impl Module {
+         allow_wave_skip: bool,
+         allow_loops: bool,
+     ) {
++        let limits = gate_limits();
+         let allow_wave_skip = allow_wave_skip && !self.pixel_stage;
+         if (!allow_uniform && !allow_wave_skip)
+             || self.blocks.is_empty()
+-            || self.blocks.len() > MAX_BLOCKS_FOR_GATING
++            || self.blocks.len() > limits.blocks
+         {
+             return;
+         }
+@@ -143,7 +180,7 @@ impl Module {
+             }
+         }
+ 
+-        let mut remaining = MAX_GATES_PER_SHADER;
++        let mut remaining = limits.gates;
+         let orig_blocks = self.blocks.len();
+         for b in 0..orig_blocks {
+             if remaining == 0 {
+@@ -162,7 +199,7 @@ impl Module {
+                 };
+                 let mut end = start + 1;
+                 while end < body.len()
+-                    && end - start < MAX_GROUP_SELECTS
++                    && end - start < limits.group_selects
+                     && matches!(self.insts[body[end] as usize].op, Op::Select(c, ..) if c == cond)
+                 {
+                     end += 1;
+@@ -186,6 +223,7 @@ impl Module {
+                                 dynamic_uniform,
+                                 &uses,
+                                 &effects,
++                                limits,
+                             ) {
+                                 if best.as_ref().is_none_or(|(c, _)| stats.cost > *c) {
+                                     best = Some((
+@@ -304,6 +342,7 @@ impl Module {
+         dynamic_uniform: bool,
+         uses: &[usize],
+         effects: &[Effect],
++        limits: GateLimits,
+     ) -> Option<(Vec<u32>, ConeStats)> {
+         let mut needed: FxHashMap<u32, usize> = FxHashMap::default();
+         for &id in &body[start..end] {
+@@ -330,7 +369,7 @@ impl Module {
+         let mut cost = 0u32;
+         let mut tex_ops = 0u32;
+         let mut mem_ops = 0u32;
+-        for &id in body[..start].iter().rev().take(MAX_SCAN_BACK) {
++        for &id in body[..start].iter().rev().take(limits.scan_back) {
+             let Some((op_cost, is_tex, is_mem)) = self.safe_speculative_op(id, effects) else {
+                 // Hard fence: never move loads or expressions across stores,
+                 // barriers, wave ops, derivatives, or unknown calls.
+@@ -358,13 +397,13 @@ impl Module {
+             insts: moved.len(),
+         };
+         let worthwhile = if dynamic_uniform {
+-            stats.cost >= WAVE_SKIP_MIN_COST
++            stats.cost >= limits.wave_cost
+                 && (stats.tex_ops >= 1
+-                    || stats.mem_ops >= 3
+-                    || stats.insts >= WAVE_SKIP_MIN_PURE_INSTS)
++                    || stats.mem_ops >= limits.wave_mem_ops
++                    || stats.insts >= limits.wave_insts)
+         } else {
+-            stats.cost >= UNIFORM_MIN_COST
+-                && (stats.mem_ops >= 1 || stats.insts >= UNIFORM_MIN_PURE_INSTS)
++            stats.cost >= limits.uniform_cost
++                && (stats.mem_ops >= 1 || stats.insts >= limits.uniform_insts)
+         };
+         if !worthwhile {
+             return None;
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index ddd2f2a..2b816b0 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -520,29 +520,42 @@ fn parse_profile_spec(spec: &str) -> EnvProfiles {
+ fn env_profiles() -> &'static EnvProfiles {
+     static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
+     ENV.get_or_init(|| {
+-        let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
+-            return EnvProfiles {
+-                file_digest: None,
+-                map: std::collections::HashMap::new(),
+-                wildcard: None,
+-            };
+-        };
+-        let trimmed = val.trim();
+-        let Some(path) = trimmed.strip_prefix('@') else {
++        if let Ok(val) = std::env::var("LARP_SHADER_PROFILES") {
++            let trimmed = val.trim();
++            if let Some(path) = trimmed.strip_prefix('@') {
++                return profiles_from_read(std::fs::read_to_string(path));
++            }
+             return parse_profile_spec(trimmed);
+-        };
+-        // Hash the very same read used to select the rules, including failure.
+-        let read = std::fs::read_to_string(path);
+-        let mut hash = blake3::Hasher::new();
+-        hash.update(&[u8::from(read.is_ok())]);
+-        let text = read.unwrap_or_default();
+-        hash.update(text.as_bytes());
+-        let mut profiles = parse_profile_spec(&text);
+-        profiles.file_digest = Some(*hash.finalize().as_bytes());
+-        profiles
++        }
++        // A portable local build can select specific optimization profiles
++        // without relying on the launcher's environment. The exact file
++        // contents are included in the existing translation settings digest,
++        // so changed shaders cannot reuse a stock translation by accident.
++        if let Ok(exe) = std::env::current_exe()
++            && let Ok(text) = std::fs::read_to_string(exe.with_file_name("shader-profiles.txt"))
++        {
++            let profiles = profiles_from_read(Ok(text));
++            if !profiles.map.is_empty() || profiles.wildcard.is_some() {
++                eprintln!("local build: shader-profiles.txt active ({} specific profiles, wildcard={})",
++                    profiles.map.len(), profiles.wildcard.is_some());
++                return profiles;
++            }
++        }
++        EnvProfiles { file_digest: None, map: std::collections::HashMap::new(), wildcard: None }
+     })
+ }
+ 
++fn profiles_from_read(read: std::io::Result<String>) -> EnvProfiles {
++    // Hash the very same read used to select the rules, including failure.
++    let mut hash = blake3::Hasher::new();
++    hash.update(&[u8::from(read.is_ok())]);
++    let text = read.unwrap_or_default();
++    hash.update(text.as_bytes());
++    let mut profiles = parse_profile_spec(&text);
++    profiles.file_digest = Some(*hash.finalize().as_bytes());
++    profiles
++}
++
+ pub(super) fn profile_file_digest() -> Option<[u8; 32]> {
+     env_profiles().file_digest
+ }
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 7c1dbf3..61fed21 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -131,6 +131,7 @@ pub fn sources() -> &'static [&'static str] {
+ pub const SWITCHES: &[&str] = &[
+     "LARP_ABI_WIDE_LOADS",
+     "LARP_ADA_FEEDBACK",
++    "LARP_AGGRESSIVE_MATERIAL_GATES",
+     "LARP_BINDLESS_WIDE",
+     "LARP_BOUNDED_ROOT_BYTES",
+     "LARP_BUNDLE_TABLE_SRVS",

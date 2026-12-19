@@ -27,6 +27,8 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
+#[cfg(not(feature = "replay"))]
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -147,17 +149,99 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     };
     #[cfg(feature = "replay")]
     let start = out.len();
+    #[cfg(feature = "replay")]
     let slots = decode(header, words, out);
+    #[cfg(not(feature = "replay"))]
+    let slots = cached_decode(layout, header, words, out);
     #[cfg(feature = "replay")]
     replay::record(header, persistent, words, slots, &out[start..]);
     Some(slots)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Layout {
     count: u16,
     // Layout bytes +10,+11,+12,+13,+15. Transient fills skip +10 and +12.
     sizes: [u8; 5],
+}
+
+// The title repeatedly allocates tables from a much smaller set of layouts.
+// Cache only their decoded shape, never descriptor records or host slots.
+// Validate both the header and the original words, so even a reused layout
+// address or a change to the title's memory cannot return stale entries.
+#[cfg(not(feature = "replay"))]
+const LAYOUT_CACHE_SLOTS: usize = 128;
+#[cfg(not(feature = "replay"))]
+const LAYOUT_CACHE_ENTRIES: usize = 32;
+
+#[cfg(not(feature = "replay"))]
+struct DecodedLayout {
+    address: u64,
+    header: Layout,
+    source: [[u8; 4]; LAYOUT_CACHE_ENTRIES],
+    decoded: [u32; LAYOUT_CACHE_ENTRIES],
+    decoded_len: usize,
+}
+
+#[cfg(not(feature = "replay"))]
+impl DecodedLayout {
+    const EMPTY: Self = Self {
+        address: 0,
+        header: Layout { count: 0, sizes: [0; 5] },
+        source: [[0; 4]; LAYOUT_CACHE_ENTRIES],
+        decoded: [0; LAYOUT_CACHE_ENTRIES],
+        decoded_len: 0,
+    };
+}
+
+#[cfg(not(feature = "replay"))]
+thread_local! {
+    static DECODED_LAYOUTS: RefCell<[DecodedLayout; LAYOUT_CACHE_SLOTS]> =
+        const { RefCell::new([const { DecodedLayout::EMPTY }; LAYOUT_CACHE_SLOTS]) };
+}
+
+#[cfg(not(feature = "replay"))]
+fn cached_decode(address: u64, header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
+    if words.is_empty() || words.len() > LAYOUT_CACHE_ENTRIES {
+        return decode(header, words, out);
+    }
+    // A copied layout has identical decoded words. Index by the shape and
+    // endpoint words when enabled; the full original words are still compared.
+    static CONTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let content = *CONTENT.get_or_init(|| std::env::var("LARP_DESCRIPTOR_CONTENT_CACHE").is_ok_and(|v| v == "1"));
+    let key = if content {
+        let first = u32::from_le_bytes(words[0]);
+        let last = u32::from_le_bytes(words[words.len() - 1]);
+        let shape = u64::from_le_bytes([header.sizes[0], header.sizes[1], header.sizes[2], header.sizes[3], header.sizes[4],
+            header.count as u8, (header.count >> 8) as u8, 0]);
+        shape ^ u64::from(first).wrapping_mul(0x9e37_79b9) ^ u64::from(last).rotate_left(23)
+    } else {
+        (address >> 3) ^ (address >> 13)
+    };
+    let index = if content {
+        (key ^ (key >> 17) ^ (key >> 31)) as usize & (LAYOUT_CACHE_SLOTS - 1)
+    } else {
+        key as usize & 63
+    };
+    DECODED_LAYOUTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let slot = &mut cache[index];
+        if (content || slot.address == address) && slot.header == header && slot.source[..words.len()] == *words {
+            out.extend_from_slice(&slot.decoded[..slot.decoded_len]);
+            add(N::LayoutCacheHit, 1);
+            return u32::from(header.count);
+        }
+        add(N::LayoutCacheMiss, 1);
+        let start = out.len();
+        let count = decode(header, words, out);
+        let decoded = &out[start..];
+        slot.address = address;
+        slot.header = header;
+        slot.source[..words.len()].copy_from_slice(words);
+        slot.decoded[..decoded.len()].copy_from_slice(decoded);
+        slot.decoded_len = decoded.len();
+        count
+    })
 }
 
 impl Layout {
@@ -473,6 +557,11 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Repeated layout shapes and exact reusable transient table records.
+    LayoutCacheHit,
+    LayoutCacheMiss,
+    TransientCacheHit,
+    TransientCacheMiss,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -560,7 +649,8 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         local descriptor cache: layout hits {:.0}, layout misses {:.0}, transient hits {:.0}, transient eligible misses {:.0}{}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -587,6 +677,10 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::LayoutCacheHit),
+        at(N::LayoutCacheMiss),
+        at(N::TransientCacheHit),
+        at(N::TransientCacheMiss),
         carry_check_text(v),
     )
 }

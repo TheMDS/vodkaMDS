@@ -2988,6 +2988,15 @@ struct StagedScope {
 
 const TRANSIENT_SETS: usize = 32;
 const TRANSIENT_MAX_ENTRIES: usize = 32;
+
+fn transient_max_entries() -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("LARP_DESCRIPTOR_CONTENT_CACHE").is_ok_and(|v| v == "1")) {
+        48
+    } else {
+        TRANSIENT_MAX_ENTRIES
+    }
+}
 // Bound sparse layouts too: words, at and owing grow with count, not entries.
 const TRANSIENT_MAX_SLOTS: u32 = 256;
 const TABLE_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
@@ -3057,10 +3066,13 @@ impl TransientTableCache {
     #[inline]
     fn hash(layout: u64, count: u32, entries: &[u32], records: &[[u64; 4]]) -> u64 {
         let mut h = layout ^ u64::from(count);
-        for (&entry, record) in entries.iter().zip(records) {
-            for word in [u64::from(entry & TABLE_SHAPE), record[0], record[1], record[2], record[3]] {
-                h = (h ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            }
+        for (&entry, &[a, b, c, d]) in entries.iter().zip(records) {
+            // As in BundleRecordCache, combine the four record words in
+            // parallel before advancing the hash. Lookup still compares
+            // every record word and the complete shape on a hash match.
+            let mixed = u64::from(entry & TABLE_SHAPE) ^ a.rotate_left(7)
+                ^ b.rotate_left(19) ^ c.rotate_left(37) ^ d.rotate_left(53);
+            h = (h ^ mixed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
         h ^ (h >> 32)
     }
@@ -3102,7 +3114,7 @@ impl TransientTableCache {
 impl Built {
     fn cacheable_transient(&self, (base, slots): (u32, u32), null: u32, seen: &Seen) -> bool {
         self.made && self.layout != 0 && self.count <= TRANSIENT_MAX_SLOTS
-            && (1..=TRANSIENT_MAX_ENTRIES).contains(&self.entries.len())
+            && (1..=transient_max_entries()).contains(&self.entries.len())
             && self.entries.len() == self.records.len()
             && self.entries.iter().enumerate().all(|(i, &e)| {
                 let k = (e & crate::tablefill::INDEX) as usize;
@@ -10747,12 +10759,13 @@ impl State {
         if !stands && let Described::Transient(layout) = described {
             let mode = transient_mode();
             if !matches!(mode, TransientMode::Off) && all_in_heap && scope.moved == now.moved
-                && count <= TRANSIENT_MAX_SLOTS && (1..=TRANSIENT_MAX_ENTRIES).contains(&built.entries.len())
+                && count <= TRANSIENT_MAX_SLOTS && (1..=transient_max_entries()).contains(&built.entries.len())
                 && let Some((base, slots)) = staged_here
             {
                 self.transient_tables.sync(self.part, scope);
                 let hash = TransientTableCache::hash(layout, count, &built.entries, &snapshot.entries);
                 if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
+                    tablefill::add(N::TransientCacheHit, 1);
                     hit = true;
                     if matches!(mode, TransientMode::Reuse) {
                         built.copy_standing(saved);
@@ -10763,6 +10776,7 @@ impl State {
                         });
                     }
                 } else {
+                    tablefill::add(N::TransientCacheMiss, 1);
                     insert = Some((hash, (base, slots)));
                 }
             }

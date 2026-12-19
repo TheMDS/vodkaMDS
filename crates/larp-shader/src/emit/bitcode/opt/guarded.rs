@@ -36,6 +36,42 @@ const MAX_SCAN_BACK: usize = 192;
 const MAX_GATES_PER_SHADER: usize = 16;
 const MAX_BLOCKS_FOR_GATING: usize = 2048;
 
+#[derive(Clone, Copy)]
+struct GateLimits {
+    uniform_cost: u32,
+    uniform_insts: usize,
+    wave_cost: u32,
+    wave_insts: usize,
+    wave_mem_ops: u32,
+    group_selects: usize,
+    scan_back: usize,
+    gates: usize,
+    blocks: usize,
+}
+
+fn gate_limits() -> GateLimits {
+    static AGGRESSIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let aggressive = *AGGRESSIVE.get_or_init(|| std::env::var("LARP_AGGRESSIVE_MATERIAL_GATES")
+        .is_ok_and(|v| v.trim() == "1"));
+    if aggressive {
+        // Try more private dependency cones, including longer lighting
+        // regions and smaller material arms. All legality checks below
+        // still apply; only the cost model and search budget change.
+        GateLimits {
+            uniform_cost: 12, uniform_insts: 8,
+            wave_cost: 18, wave_insts: 12, wave_mem_ops: 2,
+            group_selects: 24, scan_back: 512, gates: 64, blocks: 4096,
+        }
+    } else {
+        GateLimits {
+            uniform_cost: UNIFORM_MIN_COST, uniform_insts: UNIFORM_MIN_PURE_INSTS,
+            wave_cost: WAVE_SKIP_MIN_COST, wave_insts: WAVE_SKIP_MIN_PURE_INSTS, wave_mem_ops: 3,
+            group_selects: MAX_GROUP_SELECTS, scan_back: MAX_SCAN_BACK,
+            gates: MAX_GATES_PER_SHADER, blocks: MAX_BLOCKS_FOR_GATING,
+        }
+    }
+}
+
 struct Gate {
     condition: V,
     take_true: bool,
@@ -95,7 +131,7 @@ impl Module {
     pub(crate) fn guard_material_work(&mut self) {
         if !lighting_gates_enabled()
             || self.blocks.is_empty()
-            || self.blocks.len() > MAX_BLOCKS_FOR_GATING
+            || self.blocks.len() > gate_limits().blocks
         {
             return;
         }
@@ -120,10 +156,11 @@ impl Module {
         allow_wave_skip: bool,
         allow_loops: bool,
     ) {
+        let limits = gate_limits();
         let allow_wave_skip = allow_wave_skip && !self.pixel_stage;
         if (!allow_uniform && !allow_wave_skip)
             || self.blocks.is_empty()
-            || self.blocks.len() > MAX_BLOCKS_FOR_GATING
+            || self.blocks.len() > limits.blocks
         {
             return;
         }
@@ -143,7 +180,7 @@ impl Module {
             }
         }
 
-        let mut remaining = MAX_GATES_PER_SHADER;
+        let mut remaining = limits.gates;
         let orig_blocks = self.blocks.len();
         for b in 0..orig_blocks {
             if remaining == 0 {
@@ -162,7 +199,7 @@ impl Module {
                 };
                 let mut end = start + 1;
                 while end < body.len()
-                    && end - start < MAX_GROUP_SELECTS
+                    && end - start < limits.group_selects
                     && matches!(self.insts[body[end] as usize].op, Op::Select(c, ..) if c == cond)
                 {
                     end += 1;
@@ -186,6 +223,7 @@ impl Module {
                                 dynamic_uniform,
                                 &uses,
                                 &effects,
+                                limits,
                             ) {
                                 if best.as_ref().is_none_or(|(c, _)| stats.cost > *c) {
                                     best = Some((
@@ -304,6 +342,7 @@ impl Module {
         dynamic_uniform: bool,
         uses: &[usize],
         effects: &[Effect],
+        limits: GateLimits,
     ) -> Option<(Vec<u32>, ConeStats)> {
         let mut needed: FxHashMap<u32, usize> = FxHashMap::default();
         for &id in &body[start..end] {
@@ -330,7 +369,7 @@ impl Module {
         let mut cost = 0u32;
         let mut tex_ops = 0u32;
         let mut mem_ops = 0u32;
-        for &id in body[..start].iter().rev().take(MAX_SCAN_BACK) {
+        for &id in body[..start].iter().rev().take(limits.scan_back) {
             let Some((op_cost, is_tex, is_mem)) = self.safe_speculative_op(id, effects) else {
                 // Hard fence: never move loads or expressions across stores,
                 // barriers, wave ops, derivatives, or unknown calls.
@@ -358,13 +397,13 @@ impl Module {
             insts: moved.len(),
         };
         let worthwhile = if dynamic_uniform {
-            stats.cost >= WAVE_SKIP_MIN_COST
+            stats.cost >= limits.wave_cost
                 && (stats.tex_ops >= 1
-                    || stats.mem_ops >= 3
-                    || stats.insts >= WAVE_SKIP_MIN_PURE_INSTS)
+                    || stats.mem_ops >= limits.wave_mem_ops
+                    || stats.insts >= limits.wave_insts)
         } else {
-            stats.cost >= UNIFORM_MIN_COST
-                && (stats.mem_ops >= 1 || stats.insts >= UNIFORM_MIN_PURE_INSTS)
+            stats.cost >= limits.uniform_cost
+                && (stats.mem_ops >= 1 || stats.insts >= limits.uniform_insts)
         };
         if !worthwhile {
             return None;

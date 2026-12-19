@@ -1,0 +1,401 @@
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index 76eb9f3..eab86b4 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -113,10 +113,54 @@ pub(crate) fn times() -> bool {
+     times_init(&ON)
+ }
+ 
++/// `LARP_CARD_TIMES` set as sums by what ran (`1`/`on`/`true`/`yes`),
++/// read once before the first report. Local `card-times.txt` beside the
++/// runtime overrides the launcher value, following the `ray-tracing.txt`
++/// pattern.
++fn local_card_times(setting: &str) -> Option<bool> {
++    match setting.trim().trim_start_matches('\u{feff}').trim().to_ascii_lowercase().as_str() {
++        "1" | "on" | "true" | "yes" => Some(true),
++        "0" | "off" | "false" | "no" => Some(false),
++        _ => None,
++    }
++}
++
++#[cfg(test)]
++mod card_times_tests {
++    use super::local_card_times;
++
++    #[test]
++    fn local_card_times_setting_is_explicit() {
++        assert_eq!(local_card_times("\u{feff}1\r\n"), Some(true));
++        assert_eq!(local_card_times("on"), Some(true));
++        assert_eq!(local_card_times("true"), Some(true));
++        assert_eq!(local_card_times("yes"), Some(true));
++        assert_eq!(local_card_times("0"), Some(false));
++        assert_eq!(local_card_times("off"), Some(false));
++        assert_eq!(local_card_times("false"), Some(false));
++        assert_eq!(local_card_times("no"), Some(false));
++        assert_eq!(local_card_times(""), None);
++        assert_eq!(local_card_times("maybe"), None);
++    }
++}
++
+ #[cold]
+ #[inline(never)]
+ fn times_init(on: &OnceLock<bool>) -> bool {
+-    *on.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
++    *on.get_or_init(|| {
++        let env_value = std::env::var("LARP_CARD_TIMES");
++        if let Ok(exe) = std::env::current_exe()
++            && let Ok(setting) = std::fs::read_to_string(exe.with_file_name("card-times.txt"))
++        {
++            if let Some(mode) = local_card_times(&setting) {
++                tracing::info!(mode, "local build: card-times.txt overrides LARP_CARD_TIMES");
++                return mode;
++            } else {
++                tracing::warn!("local build: expected 0 or 1 in card-times.txt, using environment value");
++            }
++        }
++        env_value.is_ok_and(|value| !value.is_empty() && value != "0")
++    })
+ }
+ 
+ /// Whether lists take timestamps at all in this run.
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index d61ae0e..5e7cfb1 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -12883,7 +12883,7 @@ impl Host {
+             self.settle(&mut submitted, WHY_SYNC);
+             if let Some(keys) = crate::poolheap::reset_views() {
+                 let slots = crate::descriptor::unmake_reset_views(&keys);
+-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
++                tracing::info!(keys = keys.len(), slots, "alias pool: cleared stale object views after a frame reset");
+             }
+         }
+         let behind = late && flying();
+diff --git a/crates/larp-gpu/src/list/thin.rs b/crates/larp-gpu/src/list/thin.rs
+index ce636b6..856c639 100644
+--- a/crates/larp-gpu/src/list/thin.rs
++++ b/crates/larp-gpu/src/list/thin.rs
+@@ -1220,16 +1220,49 @@ fn wake_workers(wake_count: usize) {
+     }
+ }
+ 
++/// `LARP_THIN_TRACE_MS` threshold in milliseconds for per-submission wall
++/// time diagnostics (`closed_us`, `inline_us`, `sleep_us`, `waits`,
++/// `incomplete`, `other_us`). Local `thin-trace-ms.txt` beside the runtime
++/// overrides the launcher value, following the `ray-tracing.txt` pattern.
++fn local_thin_trace_ms(setting: &str) -> Option<u64> {
++    setting
++        .trim()
++        .trim_start_matches('\u{feff}')
++        .trim()
++        .parse::<u64>()
++        .ok()
++}
++
++#[cfg(test)]
++mod thin_trace_tests {
++    use super::local_thin_trace_ms;
++
++    #[test]
++    fn local_thin_trace_ms_setting_is_explicit() {
++        assert_eq!(local_thin_trace_ms("\u{feff}5\r\n"), Some(5));
++        assert_eq!(local_thin_trace_ms("10"), Some(10));
++        assert_eq!(local_thin_trace_ms("  20  "), Some(20));
++        assert_eq!(local_thin_trace_ms(""), None);
++        assert_eq!(local_thin_trace_ms("abc"), None);
++    }
++}
++
+ /// Optional per-submission wall times. Worker activity can overlap every
+ /// interval. This cannot by itself attribute time to the GPU or driver.
+ fn trace_us() -> u64 {
+     static US: OnceLock<u64> = OnceLock::new();
+     *US.get_or_init(|| {
+-        std::env::var("LARP_THIN_TRACE_MS")
++        let env_value = std::env::var("LARP_THIN_TRACE_MS");
++        let file_value = std::env::current_exe()
+             .ok()
+-            .and_then(|raw| raw.trim().parse::<u64>().ok())
+-            .unwrap_or(0)
+-            .saturating_mul(1_000)
++            .and_then(|exe| std::fs::read_to_string(exe.with_file_name("thin-trace-ms.txt")).ok())
++            .and_then(|s| local_thin_trace_ms(&s));
++        if let Some(ms) = file_value {
++            tracing::info!(ms, "local build: thin-trace-ms.txt overrides LARP_THIN_TRACE_MS");
++            return ms.saturating_mul(1_000);
++        }
++        let ms = env_value.ok().and_then(|raw| raw.trim().parse::<u64>().ok());
++        ms.unwrap_or(0).saturating_mul(1_000)
+     })
+ }
+ 
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index aa51488..c2892ed 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -57,7 +57,9 @@ const TIER_PREDICTED: u8 = 4;
+ /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum PreloadNoDepthMode {
+-    /// Default on native Windows: preload previously drawn/bake/cull pipelines
++    /// Draw history plus only the bounded cut and sibling predictions.
++    Balanced,
++    /// Native Windows auto policy: preload previously drawn/bake/cull pipelines
+     /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
+     /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
+     /// RAM/commit headroom drops below the safety floor.
+@@ -87,6 +89,7 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
+         return default;
+     }
+     match s.as_str() {
++        "balanced" => PreloadNoDepthMode::Balanced,
+         "auto" | "1" | "on" | "true" | "yes" | "shadows" | "shadow" | "rts0" => {
+             PreloadNoDepthMode::Auto
+         }
+@@ -97,18 +100,26 @@ fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDep
+         _ => {
+             tracing::warn!(
+                 value = raw,
+-                "LARP_PRELOAD_NO_DEPTH: unrecognized value (expected auto, shadows, all, force, drawn, or off); using default"
++                "LARP_PRELOAD_NO_DEPTH: unrecognized value (expected balanced, auto, shadows, all, force, drawn, or off); using default"
+             );
+             default
+         }
+     }
+ }
+ 
++// "drawn" restores Build 2. "auto" restores the stock Windows policy.
++fn memory_preload_mode(value: Option<&str>, wine: bool) -> PreloadNoDepthMode {
++    match value.map(str::trim) {
++        None | Some("") => PreloadNoDepthMode::Balanced,
++        explicit => parse_preload_no_depth_mode(explicit, wine),
++    }
++}
++
+ fn preload_no_depth_mode() -> PreloadNoDepthMode {
+     static MODE: OnceLock<PreloadNoDepthMode> = OnceLock::new();
+     *MODE.get_or_init(|| {
+         let env = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
+-        let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());
++        let mode = memory_preload_mode(env.as_deref(), crate::host::on_wine());
+         tracing::info!(?mode, "pipelines: graphics_no_depth startup preload mode");
+         mode
+     })
+@@ -125,8 +136,9 @@ const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
+ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
+     match (mode, tier) {
+         (PreloadNoDepthMode::Off, _) | (_, TIER_NONE) => None,
+-        (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+-        (PreloadNoDepthMode::Drawn, _) => None,
++        (PreloadNoDepthMode::Drawn | PreloadNoDepthMode::Balanced, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
++        (PreloadNoDepthMode::Balanced, TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
++        (PreloadNoDepthMode::Drawn | PreloadNoDepthMode::Balanced, _) => None,
+         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+         (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+         (PreloadNoDepthMode::Auto, _) => None,
+@@ -1743,25 +1755,27 @@ fn cut_limit<'a>(
+     }
+ }
+ 
+-// Keep the two experiments independent and opt-in. The old drawn-only,
+-// off and explicit broad modes retain their existing semantics.
++// Balanced enables both predictors, but never the whole shadow tier.
++// Each predictor still accepts an explicit zero to disable it independently.
+ #[derive(Clone, Copy, Default)]
+ struct Predictions {
+     cuts: bool,
+     siblings: bool,
+ }
+ 
++fn prediction_plan(mode: PreloadNoDepthMode, cuts: Option<bool>, siblings: Option<bool>) -> Predictions {
++    if !matches!(mode, PreloadNoDepthMode::Auto | PreloadNoDepthMode::Balanced) {
++        return Predictions::default();
++    }
++    let default = mode == PreloadNoDepthMode::Balanced;
++    Predictions { cuts: cuts.unwrap_or(default), siblings: siblings.unwrap_or(default) }
++}
++
+ fn predictions() -> Predictions {
+     static PLAN: OnceLock<Predictions> = OnceLock::new();
+     *PLAN.get_or_init(|| {
+-        let enabled = |name| std::env::var_os(name).is_some_and(|v| v == "1");
+-        let cuts = enabled("LARP_CUT_PSO_PRELOAD");
+-        let siblings = enabled("LARP_WARM_SIBLINGS");
+-        if (cuts || siblings) && preload_no_depth_mode() == PreloadNoDepthMode::Auto {
+-            Predictions { cuts, siblings }
+-        } else {
+-            Predictions::default()
+-        }
++        let enabled = |name| std::env::var_os(name).map(|v| v == "1");
++        prediction_plan(preload_no_depth_mode(), enabled("LARP_CUT_PSO_PRELOAD"), enabled("LARP_WARM_SIBLINGS"))
+     })
+ }
+ 
+@@ -1777,12 +1791,12 @@ fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figu
+         && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
+ }
+ 
+-fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
++fn mark_prediction(p: &Pending, include_shadow_cuts: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
+     if p.computes() || p.base.is_some() {
+         return;
+     }
+     let tier = p.preload_tier();
+-    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!lazy && tier == TIER_NO_DEPTH_SHADOW) {
++    if tier == TIER_DRAWN || tier == TIER_PREDICTED || (!include_shadow_cuts && tier == TIER_NO_DEPTH_SHADOW) {
+         return;
+     }
+     let limit = if cuts {
+@@ -1841,7 +1855,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
+     if !p.computes() && prior_draws().contains(p.key()) {
+         p.mark_preload_drawn();
+     } else if plan.cuts {
+-        mark_prediction(&p, lazy, true, false, &CUTS);
++        let selective = lazy || preload_no_depth_mode() == PreloadNoDepthMode::Balanced;
++        mark_prediction(&p, selective, true, false, &CUTS);
+     }
+     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
+         queue(&p);
+@@ -1933,6 +1948,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
+         }
+         let predict = (plan.cuts || plan.siblings)
+             && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures());
++        let selective = lazy || preload_no_depth_mode() == PreloadNoDepthMode::Balanced;
++        tracing::info!(cuts = plan.cuts, siblings = plan.siblings, predict, "pipelines: prediction replay admission");
+         if lazy && !replay_drawn && !predict {
+             tracing::info!("pipelines: skipped prediction replay for lack of memory headroom");
+             return;
+@@ -2001,7 +2018,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
+                 drawn_marked += 1;
+             } else if predict {
+                 let sibling = siblings.contains(p.key());
+-                mark_prediction(&p, lazy, plan.cuts, sibling, &CUTS);
++                mark_prediction(&p, selective, plan.cuts, sibling, &CUTS);
+                 if sibling && p.preload_tier() == TIER_PREDICTED {
+                     related_preloads += 1;
+                 }
+@@ -5134,6 +5151,29 @@ mod tests {
+         }));
+     }
+ 
++    #[test]
++    fn balanced_profile_keeps_history_and_only_bounded_predictions() {
++        for value in [None, Some("  ")] {
++            let mode = memory_preload_mode(value, false);
++            assert_eq!(preload_floor_for(mode, TIER_DRAWN), Some(PRELOAD_DRAWN_FLOOR_BYTES));
++            assert_eq!(preload_floor_for(mode, TIER_NO_DEPTH_SHADOW), None);
++            assert_eq!(preload_floor_for(mode, TIER_NO_DEPTH_OTHER), None);
++            assert_eq!(preload_floor_for(mode, TIER_PREDICTED), Some(PRELOAD_UNSEEN_FLOOR_BYTES));
++            let plan = prediction_plan(mode, None, None);
++            assert!(plan.cuts && plan.siblings);
++        }
++        let mode = memory_preload_mode(Some("drawn"), false);
++        assert_eq!(preload_floor_for(mode, TIER_PREDICTED), None);
++        assert_eq!(preload_floor_for(mode, TIER_DRAWN), Some(PRELOAD_DRAWN_FLOOR_BYTES));
++        assert!(!prediction_plan(mode, Some(true), Some(true)).cuts);
++        let plan = prediction_plan(PreloadNoDepthMode::Balanced, Some(false), None);
++        assert!(!plan.cuts && plan.siblings);
++        let stock = prediction_plan(PreloadNoDepthMode::Auto, None, None);
++        assert!(!stock.cuts && !stock.siblings);
++        assert_eq!(memory_preload_mode(Some("auto"), false), PreloadNoDepthMode::Auto);
++        assert_eq!(memory_preload_mode(Some("off"), false), PreloadNoDepthMode::Off);
++    }
++
+     #[test]
+     fn preload_no_depth_mode_parsing_and_ram_floors() {
+         assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 0ac2369..79eebc2 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -199,11 +199,39 @@ unsafe impl Sync for Ready {}
+ 
+ static READY: OnceLock<Option<Ready>> = OnceLock::new();
+ 
++// Local build only. The stock launcher always supplies "hardware".
++// Read once, before the first RT allocation. Never switch live resources.
++fn local_rt_mode(setting: &str) -> Option<&'static str> {
++    match setting.trim().trim_start_matches('\u{feff}').trim().to_ascii_lowercase().as_str() {
++        "off" => Some("off"),
++        "hardware" => Some("hardware"),
++        _ => None,
++    }
++}
++
++#[test]
++fn local_rt_setting_is_explicit() {
++    assert_eq!(local_rt_mode("\u{feff} OFF\r\n"), Some("off"));
++    assert_eq!(local_rt_mode("hardware"), Some("hardware"));
++    assert_eq!(local_rt_mode(""), None);
++    assert_eq!(local_rt_mode("of"), None);
++}
++
+ /// `LARP_RT=off` keeps the DXR bindings valid with an empty TLAS.
+ fn off() -> bool {
+     static OFF: OnceLock<bool> = OnceLock::new();
+     *OFF.get_or_init(|| {
+-        let value = std::env::var("LARP_RT").unwrap_or_default();
++        let mut value = std::env::var("LARP_RT").unwrap_or_default();
++        if let Ok(exe) = std::env::current_exe()
++            && let Ok(setting) = std::fs::read_to_string(exe.with_file_name("ray-tracing.txt"))
++        {
++            if let Some(mode) = local_rt_mode(&setting) {
++                tracing::info!(mode, "local build: ray-tracing.txt overrides launcher RT selection");
++                value = mode.to_owned();
++            } else {
++                tracing::warn!("local build: expected off or hardware in ray-tracing.txt, using launcher value");
++            }
++        }
+         match value.trim().to_ascii_lowercase().as_str() {
+             "off" => {
+                 tracing::info!("host ray tracing: LARP_RT=off, rays trace against an empty TLAS");
+diff --git a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+index 7ff84a3..7afc0a4 100644
+--- a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
++++ b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+@@ -143,6 +143,12 @@ fn budget_mb(ram: Option<u64>) -> usize {
+     }
+ }
+ 
++// Bound disposable decoded data, not in-flight I/O or the on-disk store.
++// Keep 12 MiB per shard (three maximum-sized records) on the 32 GiB machine.
++fn memory_budget_mb(ram: Option<u64>, override_mb: Option<usize>) -> usize {
++    override_mb.unwrap_or_else(|| budget_mb(ram).min(192)).min(2048)
++}
++
+ fn budget() -> usize {
+     #[cfg(test)]
+     if let Some(limit) = tests::LIMIT.get() {
+@@ -150,11 +156,10 @@ fn budget() -> usize {
+     }
+     static BYTES: OnceLock<usize> = OnceLock::new();
+     *BYTES.get_or_init(|| {
+-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
++        let override_mb = std::env::var("LARP_INFLATE_CACHE_MB")
+             .ok()
+-            .and_then(|s| s.parse::<usize>().ok())
+-            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
+-            .min(2048);
++            .and_then(|s| s.parse::<usize>().ok());
++        let mb = memory_budget_mb(super::total_ram_gib(), override_mb);
+         tracing::info!(mb, "dstorage: decoded zlib working set");
+         mb * MIB / SHARDS
+     })
+@@ -863,6 +868,17 @@ pub(super) mod tests {
+         assert_eq!(hold.as_slice(), &[0; 8]);
+         assert_eq!(cache.used, 16);
+     }
++    #[test]
++    fn memory_profile_bounds_decoded_cache_and_respects_overrides() {
++        assert_eq!(memory_budget_mb(None, None), 0);
++        assert_eq!(memory_budget_mb(Some(8), None), 0);
++        assert_eq!(memory_budget_mb(Some(32), None), 192);
++        assert_eq!(memory_budget_mb(Some(32), None) * MIB / SHARDS, 3 * MAX_RECORD_BYTES);
++        assert_eq!(memory_budget_mb(Some(32), Some(0)), 0);
++        assert_eq!(memory_budget_mb(Some(32), Some(512)), 512);
++        assert_eq!(memory_budget_mb(Some(32), Some(4096)), 2048);
++    }
++
+     #[test]
+     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
+         let mut cache = Shard::default();

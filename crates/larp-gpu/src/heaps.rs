@@ -303,6 +303,26 @@ const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
 static LOW_RAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RETENTION_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn lean_retention() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LEAN_RETENTION").is_ok_and(|value| value == "1"))
+}
+
+/// Maintain headroom for other applications by trimming only reclaimable
+/// backing storage earlier than the critical active-allocation policy.
+fn retention_pressure(ram: bool, headroom: Option<(u64, u64)>) -> bool {
+    if !lean_retention() {
+        return ram;
+    }
+    let previous = RETENTION_PRESSURE.load(Ordering::Relaxed);
+    let pressure = ram || headroom.map_or(previous, |(commit, physical)| {
+        commit.min(physical) < if previous { 11 << 30 } else { 9 << 30 }
+    });
+    RETENTION_PRESSURE.store(pressure, Ordering::Relaxed);
+    pressure
+}
 
 pub(crate) fn low_ram() -> bool {
     LOW_RAM.load(Ordering::Relaxed)
@@ -391,11 +411,12 @@ pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
     let ram = ram_pressure(low_ram(), headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
-    if ram {
+    let reclaim = retention_pressure(ram, headroom);
+    if reclaim {
         crate::pager::reclaim_kept();
     }
     let video = crate::host::host().and_then(|h| h.video_memory());
-    let limit = upload_spares(ram, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
+    let limit = upload_spares(reclaim, headroom, video, UPLOAD_SPARES.load(Ordering::Relaxed));
     UPLOAD_SPARES.store(limit, Ordering::Relaxed);
     crate::detile_gpu::trim_idle();
     let pressure = limit < UPLOAD_LIMIT;

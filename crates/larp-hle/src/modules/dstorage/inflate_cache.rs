@@ -143,6 +143,12 @@ fn budget_mb(ram: Option<u64>) -> usize {
     }
 }
 
+// Bound disposable decoded data, not in-flight I/O or the on-disk store.
+// Keep 12 MiB per shard (three maximum-sized records) on the 32 GiB machine.
+fn memory_budget_mb(ram: Option<u64>, override_mb: Option<usize>) -> usize {
+    override_mb.unwrap_or_else(|| budget_mb(ram).min(192)).min(2048)
+}
+
 fn budget() -> usize {
     #[cfg(test)]
     if let Some(limit) = tests::LIMIT.get() {
@@ -150,11 +156,10 @@ fn budget() -> usize {
     }
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
+        let override_mb = std::env::var("LARP_INFLATE_CACHE_MB")
             .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or_else(|| budget_mb(super::total_ram_gib()))
-            .min(2048);
+            .and_then(|s| s.parse::<usize>().ok());
+        let mb = memory_budget_mb(super::total_ram_gib(), override_mb);
         tracing::info!(mb, "dstorage: decoded zlib working set");
         mb * MIB / SHARDS
     })
@@ -863,6 +868,17 @@ pub(super) mod tests {
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
     }
+    #[test]
+    fn memory_profile_bounds_decoded_cache_and_respects_overrides() {
+        assert_eq!(memory_budget_mb(None, None), 0);
+        assert_eq!(memory_budget_mb(Some(8), None), 0);
+        assert_eq!(memory_budget_mb(Some(32), None), 192);
+        assert_eq!(memory_budget_mb(Some(32), None) * MIB / SHARDS, 3 * MAX_RECORD_BYTES);
+        assert_eq!(memory_budget_mb(Some(32), Some(0)), 0);
+        assert_eq!(memory_budget_mb(Some(32), Some(512)), 512);
+        assert_eq!(memory_budget_mb(Some(32), Some(4096)), 2048);
+    }
+
     #[test]
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();

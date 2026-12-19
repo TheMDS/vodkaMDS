@@ -1,0 +1,7 @@
+# Build 8: validated Standard-profile experiments for three Gather_Classified compute programs.
+5d31643ffcd84085=standard
+e5008781a83e9e6d=standard
+26cf79a814c4a7c8=standard
+87df99711607dd60=standard
+be6ce5d849d51127=standard
+776d835da5ffa646=standard

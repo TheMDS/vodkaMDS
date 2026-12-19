@@ -7703,6 +7703,33 @@ struct CardCopy {
     len: u64,
 }
 
+/// Merge consecutive planned transfers only when their source and
+/// destination are identical and both byte ranges are adjacent. The planner
+/// has already enforced legal buffer states and dependency order.
+fn coalesce_card_copies(mut copies: Vec<CardCopy>) -> Vec<CardCopy> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_CARD_COPY_COALESCE").is_ok_and(|v| v == "1")) || copies.len() < 2 {
+        return copies;
+    }
+    copies.dedup_by(|next, previous| {
+        if std::sync::Arc::ptr_eq(&previous.src, &next.src)
+            && std::sync::Arc::ptr_eq(&previous.dst, &next.dst)
+            && previous.from.checked_add(previous.len) == Some(next.from)
+            && previous.to.checked_add(previous.len) == Some(next.to)
+            && let Some(len) = previous.len.checked_add(next.len)
+        {
+            previous.len = len;
+            CARD_COPY_MERGED.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    });
+    copies
+}
+
+static CARD_COPY_MERGED: AtomicU64 = AtomicU64::new(0);
+
 /// What a submission does on the card for a step instead of settling
 /// ([`copy_late`], [`refresh_late`]), by the step's address.
 enum Planned {
@@ -11084,6 +11111,7 @@ impl Host {
         coalesce: Option<&mut PreludeSends>,
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
+        let copies = coalesce_card_copies(copies);
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: smallvec::SmallVec<[Declared; 4]> =
@@ -12201,7 +12229,10 @@ impl Host {
         }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value <= waited[queue] {
+            return false;
+        }
+        if unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -12211,7 +12242,7 @@ impl Host {
         }
         waited[queue] = value;
         crate::queues::waited(queue, why);
-        crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
+        crate::cardzones::behind_other(queue, why);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
         if let Some(clock) = self.card_clock() {
@@ -12493,10 +12524,17 @@ impl Host {
         else {
             return;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
-        if let Some((latest, found)) = untold {
-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
-            crate::queues::untold_textures(GRAPHICS, found, waited);
+        // Both dependencies are on the same compute fence and no graphics
+        // work is submitted between them. Waiting for the larger value is
+        // sufficient for both, as in compute_lists. Preserve the reason of
+        // the dependency that actually determines that value.
+        let (value, why) = match untold {
+            Some((latest, _)) if latest > shared => (latest, crate::queues::WHY_UNTOLD),
+            _ => (shared, crate::queues::WHY_SHARED),
+        };
+        let waited = self.order(GRAPHICS, value, why);
+        if let Some((_, found)) = untold {
+            crate::queues::untold_textures(GRAPHICS, found, waited && why == crate::queues::WHY_UNTOLD);
         }
     }
 
@@ -12883,7 +12921,7 @@ impl Host {
             self.settle(&mut submitted, WHY_SYNC);
             if let Some(keys) = crate::poolheap::reset_views() {
                 let slots = crate::descriptor::unmake_reset_views(&keys);
-                tracing::debug!(slots, "alias pool: cleared stale object views after a frame reset");
+                tracing::info!(keys = keys.len(), slots, "alias pool: cleared stale object views after a frame reset");
             }
         }
         let behind = late && flying();
@@ -13960,6 +13998,24 @@ impl Drop for HostList {
 }
 
 impl HostList {
+    /// Conditions a compute-only graphics recording would need to resolve
+    /// before re-recording for a compute allocator. These are conservative
+    /// observations, not a sufficient proof of safe queue migration.
+    pub(crate) fn migration_blockers(&self) -> [bool; 6] {
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let textures = !named.is_empty();
+        let graphics_state = named.values().any(|n| n.seen & (0x4 | 0x10 | 0x100 | 0x1000) != 0);
+        drop(named);
+        let layouts = !self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let deferred = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+        let transfer = !deferred.writes.is_empty() || !deferred.backs.is_empty()
+            || !deferred.readbacks.is_empty() || !deferred.texture_backs.is_empty();
+        let cpu_work = deferred.copies.iter().any(|s| !matches!(s, Step::GpuWrite(..)));
+        drop(deferred);
+        let sync = self.repeat().syncs || self.rt_read.load(Ordering::Relaxed) || self.rt_write.load(Ordering::Relaxed);
+        [graphics_state, layouts, textures, transfer, cpu_work, sync]
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -17619,10 +17675,15 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        crate::submitahead::note_frames(frames);
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            let merged = CARD_COPY_MERGED.swap(0, Ordering::Relaxed);
+            if merged != 0 {
+                tracing::info!(merged, "card copy coalescing: redundant copy commands avoided since last report");
+            }
+            crate::submitahead::line();
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();

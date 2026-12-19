@@ -796,6 +796,57 @@ fn execute_borrowed(host: &crate::host::Host, lists: &[This]) {
     host.execute(&runs);
 }
 
+/// Opt-in recording/submission counters. Repeating a closed list can be
+/// legitimate, so the audit observes every occurrence without changing it.
+#[inline]
+pub(crate) fn submission_audit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMISSION_AUDIT").is_ok_and(|v| v == "1"))
+}
+
+static AUDIT_CALLS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_TITLE_LISTS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_TITLE_DUPLICATES: AtomicU64 = AtomicU64::new(0);
+static AUDIT_TRANSLATED_LISTS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_TRANSLATED_DUPLICATES: AtomicU64 = AtomicU64::new(0);
+static AUDIT_DETACHED: AtomicU64 = AtomicU64::new(0);
+static AUDIT_REPEAT_RECORDINGS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_REPEAT_WORK: AtomicU64 = AtomicU64::new(0);
+static AUDIT_HOST_PARTS: AtomicU64 = AtomicU64::new(0);
+static AUDIT_REPEAT_PARTS: AtomicU64 = AtomicU64::new(0);
+
+fn duplicate_slots(lists: &[This]) -> u64 {
+    lists.iter().enumerate().filter(|&(i, list)| !list.is_null() && lists[..i].contains(list)).count() as u64
+}
+
+pub(crate) fn audit_host_parts(parts: u64, repeated: u64) {
+    AUDIT_HOST_PARTS.fetch_add(parts, Ordering::Relaxed);
+    AUDIT_REPEAT_PARTS.fetch_add(repeated, Ordering::Relaxed);
+}
+
+pub(crate) fn audit_detached_recording(repeated: bool, had_work: bool) {
+    AUDIT_DETACHED.fetch_add(1, Ordering::Relaxed);
+    AUDIT_REPEAT_RECORDINGS.fetch_add(u64::from(repeated), Ordering::Relaxed);
+    AUDIT_REPEAT_WORK.fetch_add(u64::from(had_work), Ordering::Relaxed);
+}
+
+fn audit_submission_line(frame: u64, draws: u64, drawn: u64, dispatches: u64, dispatched: u64) {
+    let take = |value: &AtomicU64| value.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        frame, draws, drawn, dispatches, dispatched,
+        calls = take(&AUDIT_CALLS), title_lists = take(&AUDIT_TITLE_LISTS),
+        title_duplicate_slots = take(&AUDIT_TITLE_DUPLICATES),
+        translated_lists = take(&AUDIT_TRANSLATED_LISTS),
+        translated_duplicate_slots = take(&AUDIT_TRANSLATED_DUPLICATES),
+        detached_recordings = take(&AUDIT_DETACHED),
+        repeated_recordings = take(&AUDIT_REPEAT_RECORDINGS),
+        repeated_recordings_with_work = take(&AUDIT_REPEAT_WORK),
+        host_parts = take(&AUDIT_HOST_PARTS),
+        previously_sent_host_parts = take(&AUDIT_REPEAT_PARTS),
+        "submission audit: 120 presents, recorded and host draw/dispatch counts and list repetition"
+    );
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -806,6 +857,12 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let audit = submission_audit_enabled();
+        if audit {
+            AUDIT_CALLS.fetch_add(1, Ordering::Relaxed);
+            AUDIT_TITLE_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
+            AUDIT_TITLE_DUPLICATES.fetch_add(duplicate_slots(lists), Ordering::Relaxed);
+        }
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
@@ -814,6 +871,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         } else {
             lists
         };
+        if audit {
+            AUDIT_TRANSLATED_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
+            AUDIT_TRANSLATED_DUPLICATES.fetch_add(duplicate_slots(lists), Ordering::Relaxed);
+        }
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
         #[cfg(feature = "diagnostics")]
@@ -1147,7 +1208,9 @@ extern "system" fn present(
     release_held(true, Releaser::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let total_draws = crate::draw::drawn();
-    if frame.is_power_of_two() {
+    let audit = submission_audit_enabled();
+    let report_counts = if audit { frame % 120 == 0 } else { frame.is_power_of_two() };
+    if report_counts {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
             static DRAWN: AtomicU64 = AtomicU64::new(0);
@@ -1158,18 +1221,18 @@ extern "system" fn present(
                 since(&DISPATCHED, crate::draw::dispatched()),
             )
         };
-        tracing::debug!(
-            frame,
-            draws,
-            drawn,
-            dispatches,
-            dispatched,
-            "present: draws and dispatches since the last line, and those run on the host"
-        );
-        if frame >= 256 {
-            let (hits, misses) = crate::shader_cache::counts();
-            tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
+        if audit {
+            audit_submission_line(frame, draws, drawn, dispatches, dispatched);
+        } else {
+            tracing::debug!(
+                frame, draws, drawn, dispatches, dispatched,
+                "present: draws and dispatches since the last line, and those run on the host"
+            );
         }
+    }
+    if frame.is_power_of_two() && frame >= 256 {
+        let (hits, misses) = crate::shader_cache::counts();
+        tracing::debug!(hits, misses, "shaders: from the cache and translated so far");
     }
     let world = crate::draw::presented(total_draws);
     crate::capture::frame_drew(frame, world);
